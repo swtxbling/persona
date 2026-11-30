@@ -5,11 +5,38 @@ import Testing
 
 @MainActor
 struct AssistantModelPanelModelTests {
+    private final class WriteGate {
+        private var firstWriteStarted = false
+        private var startedContinuation: CheckedContinuation<Void, Never>?
+        private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+        func enter() async {
+            guard !firstWriteStarted else { return }
+            firstWriteStarted = true
+            startedContinuation?.resume()
+            startedContinuation = nil
+            await withCheckedContinuation { releaseContinuation = $0 }
+        }
+
+        func waitForFirstWrite() async {
+            guard !firstWriteStarted else { return }
+            await withCheckedContinuation { startedContinuation = $0 }
+        }
+
+        func release() {
+            releaseContinuation?.resume()
+            releaseContinuation = nil
+        }
+    }
+
     private final class Recorder {
         var launcherRefreshes: [Bool] = []
         var modelRefreshes: [String: [Bool]] = [:]
         var kept: ModelPick?
+        var keptPicks: [ModelPick] = []
         var dropped = false
+        var dropCount = 0
+        var writeGate: WriteGate?
         var launcherError: APIError?
         var launcherResponse: APIClient.LaunchersResponse?
         var modelErrors: [String: APIError] = [:]
@@ -50,10 +77,14 @@ struct AssistantModelPanelModelTests {
             },
             keep: { _, pick in
                 recorder.kept = pick
+                recorder.keptPicks.append(pick)
+                await recorder.writeGate?.enter()
                 return true
             },
             drop: { _ in
                 recorder.dropped = true
+                recorder.dropCount += 1
+                await recorder.writeGate?.enter()
                 return true
             },
             canSwitch: { _ in recorder.canSwitch },
@@ -63,6 +94,7 @@ struct AssistantModelPanelModelTests {
             },
             switchConversation: { _, request in
                 recorder.switchRequests.append(request)
+                await recorder.writeGate?.enter()
                 if let error = recorder.switchError { throw error }
             },
             refreshAssistant: { recorder.pillRefreshes += 1 }
@@ -336,6 +368,117 @@ struct AssistantModelPanelModelTests {
         #expect(body["expected_epoch"] as? Int == 8 && body["source_machine_id"] as? String == "box")
         #expect(body["machine_id"] as? String == "box" && body["launcher"] as? String == "agy")
         #expect(body["permission_mode"] as? String == "acceptEdits")
+    }
+
+    @Test func chooseRejectsAReentrantWriteAndRecoversAfterItFinishes() async throws {
+        let recorder = Recorder()
+        let gate = WriteGate()
+        recorder.writeGate = gate
+        let panel = AssistantModelPanelModel(key: key, machine: machine, deps: deps(recorder))
+        let session = try session()
+
+        async let firstResult = panel.choose(launcher: "claude", model: "haiku", session: session)
+        await gate.waitForFirstWrite()
+        #expect(panel.busyLauncher == "claude")
+
+        let secondResult = await panel.choose(launcher: "claude", model: "claude-sonnet-5-5", session: session)
+        #expect(secondResult == false)
+        #expect(recorder.keptPicks.map(\.model) == ["haiku"])
+
+        gate.release()
+        let firstFinished = try await firstResult
+        #expect(firstFinished)
+        #expect(panel.busyLauncher == nil)
+        #expect(recorder.keptPicks.map(\.model) == ["haiku"])
+
+        let nextResult = await panel.choose(launcher: "claude", model: "claude-sonnet-5-5", session: session)
+        #expect(nextResult)
+        #expect(recorder.keptPicks.map(\.model) == ["haiku", "claude-sonnet-5-5"])
+        #expect(panel.busyLauncher == nil)
+    }
+
+    @Test func followDefaultRejectsAReentrantDropAndRecoversAfterItFinishes() async throws {
+        let recorder = Recorder()
+        let gate = WriteGate()
+        recorder.writeGate = gate
+        let panel = AssistantModelPanelModel(key: key, machine: machine, deps: deps(recorder))
+
+        async let firstResult = panel.followDefault()
+        await gate.waitForFirstWrite()
+        #expect(panel.busyLauncher == "")
+
+        let secondResult = await panel.followDefault()
+        #expect(secondResult == false)
+        #expect(recorder.dropCount == 1)
+
+        gate.release()
+        let firstFinished = try await firstResult
+        #expect(firstFinished)
+        #expect(panel.busyLauncher == nil)
+        #expect(recorder.dropCount == 1)
+
+        let nextResult = await panel.followDefault()
+        #expect(nextResult)
+        #expect(recorder.dropCount == 2)
+        #expect(panel.busyLauncher == nil)
+    }
+
+    @Test func confirmSwitchRejectsAWriteWhileFollowDefaultIsInFlight() async throws {
+        let recorder = Recorder()
+        recorder.canSwitch = true
+        let gate = WriteGate()
+        recorder.writeGate = gate
+        let panel = AssistantModelPanelModel(key: key, machine: machine, deps: deps(recorder))
+        await panel.load()
+        let session = try session()
+        let staged = await panel.choose(launcher: "agy", model: "gemini", session: session)
+        #expect(!staged && panel.switchPick != nil)
+
+        async let dropResult = panel.followDefault()
+        await gate.waitForFirstWrite()
+        #expect(panel.busyLauncher == "")
+
+        let confirmedDuringDrop = await panel.confirmSwitch(session: session)
+        #expect(confirmedDuringDrop == false)
+        #expect(panel.busyLauncher == "")
+        #expect(panel.switchPick != nil)
+        #expect(recorder.segmentReads == 0 && recorder.switchRequests.isEmpty)
+
+        gate.release()
+        let dropFinished = try await dropResult
+        #expect(dropFinished)
+        #expect(panel.busyLauncher == nil)
+
+        let confirmedAfterDrop = await panel.confirmSwitch(session: session)
+        #expect(confirmedAfterDrop)
+        #expect(recorder.segmentReads == 1 && recorder.switchRequests.count == 1)
+        #expect(panel.switchPick == nil && panel.busyLauncher == nil && !panel.switching)
+    }
+
+    @Test func confirmSwitchKeepsOneSwitchInFlightAndClearsItsBusyStateAfterward() async throws {
+        let recorder = Recorder()
+        recorder.canSwitch = true
+        let gate = WriteGate()
+        recorder.writeGate = gate
+        let panel = AssistantModelPanelModel(key: key, machine: machine, deps: deps(recorder))
+        await panel.load()
+        _ = await panel.choose(launcher: "agy", model: "gemini", session: try session())
+
+        async let firstResult = panel.confirmSwitch(session: try session())
+        await gate.waitForFirstWrite()
+        #expect(panel.busyLauncher == "agy")
+        #expect(panel.switching)
+
+        let secondResult = await panel.confirmSwitch(session: try session())
+        #expect(secondResult == false)
+        #expect(recorder.switchRequests.count == 1)
+
+        gate.release()
+        let firstFinished = try await firstResult
+        #expect(firstFinished)
+        #expect(panel.busyLauncher == nil)
+        #expect(!panel.switching)
+        #expect(recorder.switchRequests.count == 1)
     }
 
     private func session(launcher: String = "claude", agent: String = "claude") throws -> Session {

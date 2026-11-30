@@ -391,6 +391,7 @@ final class AssistantModelPanelModel {
 
     /// Keeps `model` (nil: its default) for `launcher`; returns whether the hub took it.
     func choose(launcher: String, model: String?, session: Session?) async -> Bool {
+        guard busyLauncher == nil else { return false }
         let current = AssistantModelChoice.effective(session: session, response: response, rule: defaultRule,
                                                      superviseResponse: superviseResponse)
         let launcherInfo = response?.launchers.first { $0.name == launcher }
@@ -424,7 +425,7 @@ final class AssistantModelPanelModel {
 
     /// Prepares without sending input, then submits one explicit operation. An uncertain retry reuses its exact body.
     func confirmSwitch(session: Session?) async -> Bool {
-        guard let session, let pick = switchPick, !switching else { return false }
+        guard let session, let pick = switchPick, !switching, busyLauncher == nil else { return false }
         switching = true
         busyLauncher = pick.launcher
         switchError = nil
@@ -475,6 +476,7 @@ final class AssistantModelPanelModel {
 
     /// The conversation follows Model configuration › Main chat again.
     func followDefault() async -> Bool {
+        guard busyLauncher == nil else { return false }
         busyLauncher = ""
         defer { busyLauncher = nil }
         return await deps.drop(key)

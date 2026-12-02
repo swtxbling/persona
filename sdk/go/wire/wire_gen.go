@@ -5786,20 +5786,32 @@ type KBSentMarkersResult struct {
 	NextAfter int            `json:"next_after,omitempty"`
 }
 
-// Values of KBKind.
+// KBKind: the kind of one knowledge-base entity.
+// A value this side does not know keeps its raw string and is not Valid.
+type KBKind string
+
 const (
-	KBKindProjects   = "projects"
-	KBKindChats      = "chats"
-	KBKindPeople     = "people"
-	KBKindDocs       = "docs"
-	KBKindMeetings   = "meetings"
-	KBKindEvents     = "events"
-	KBKindRecordings = "recordings"
-	KBKindTopics     = "topics"
+	KBKindProjects   KBKind = "projects"
+	KBKindChats      KBKind = "chats"
+	KBKindPeople     KBKind = "people"
+	KBKindDocs       KBKind = "docs"
+	KBKindMeetings   KBKind = "meetings"
+	KBKindEvents     KBKind = "events"
+	KBKindRecordings KBKind = "recordings"
+	KBKindTopics     KBKind = "topics"
 )
 
 // KBKinds are the values of KBKind, in order.
-var KBKinds = []string{"projects", "chats", "people", "docs", "meetings", "events", "recordings", "topics"}
+var KBKinds = []KBKind{KBKindProjects, KBKindChats, KBKindPeople, KBKindDocs, KBKindMeetings, KBKindEvents, KBKindRecordings, KBKindTopics}
+
+// Valid reports whether v is one of KBKinds.
+func (v KBKind) Valid() bool {
+	switch v {
+	case KBKindProjects, KBKindChats, KBKindPeople, KBKindDocs, KBKindMeetings, KBKindEvents, KBKindRecordings, KBKindTopics:
+		return true
+	}
+	return false
+}
 
 // KBErrorCode: error.code of a knowledge-base call besides permission_denied (data {scope}, the one missing):
 // invalid_params, not_found, assistant_offline (the manager is away), kb_unavailable (not open yet), conflict
@@ -5851,7 +5863,7 @@ type KBHandle struct {
 
 // KBListParams: kb.list: one kind's entities, ranked; pages are not a snapshot (deduplicate, read again when needed).
 type KBListParams struct {
-	Kind string `json:"kind"`
+	Kind KBKind `json:"kind"`
 	Tag  string `json:"tag,omitempty"`
 	// 0 is 30.
 	Limit  int `json:"limit,omitempty"`
@@ -5920,7 +5932,7 @@ type KBRecentParams struct {
 	// An RFC 3339 time; none is now.
 	Until string `json:"until,omitempty"`
 	// None is chats, docs, meetings, events and recordings.
-	Kinds []string `json:"kinds,omitempty"`
+	Kinds []KBKind `json:"kinds,omitempty"`
 	// 0 is 50.
 	Limit  int `json:"limit,omitempty"`
 	Offset int `json:"offset,omitempty"`
@@ -5937,9 +5949,9 @@ type KBRecentResult struct {
 // KBGetParams: kb.get: one entity, with its most recent messages (recent_chars, none is 12000; 0 leaves them out).
 // Live agents are not in it.
 type KBGetParams struct {
-	Kind        string `json:"kind"`
-	ID          string `json:"id"`
-	RecentChars *int   `json:"recent_chars,omitempty"`
+	Kind        KBKind     `json:"kind"`
+	ID          KBEntityID `json:"id"`
+	RecentChars *int       `json:"recent_chars,omitempty"`
 }
 
 type KBGetResult struct {
@@ -6202,7 +6214,7 @@ type KBRecordingSegment struct {
 
 // KBDayParams: kb.day: a chat's messages of one day in the knowledge base's time zone.
 type KBDayParams struct {
-	ID string `json:"id"`
+	ID KBEntityID `json:"id"`
 	// YYYY-MM-DD, a real date (the hub refuses 2026-13-45).
 	Day string `json:"day"`
 }
@@ -6254,8 +6266,8 @@ type KBHit struct {
 // lock and the remove_* lists). A field left out is kept; the other lists add to what is there. Protected fields and
 // history limits: docs/assistant/knowledge.md.
 type KBUpdateParams struct {
-	Kind string `json:"kind"`
-	ID   string `json:"id"`
+	Kind KBKind     `json:"kind"`
+	ID   KBEntityID `json:"id"`
 	// Confirmed facts automatic writes cannot replace; an empty string clears them.
 	Pinned *string `json:"pinned,omitempty"`
 	// Whether an importance / relevance given here is kept from automatic tagging (default true).
@@ -6266,15 +6278,15 @@ type KBUpdateParams struct {
 	RemoveProjects []string `json:"remove_projects,omitempty"`
 	Name           string   `json:"name,omitempty"`
 	// A project's: short or long.
-	ProjectKind string `json:"project_kind,omitempty"`
+	ProjectKind KBProjectKind `json:"project_kind,omitempty"`
 	// People: active, ignored or self; other values are rejected by kb.update. Projects: active, paused, done or
 	// ignored. Omitted or empty keeps the current status; active restores a person.
-	Status     string `json:"status,omitempty"`
-	Goal       string `json:"goal,omitempty"`
-	MyRole     string `json:"my_role,omitempty"`
-	Note       string `json:"note,omitempty"`
-	Importance string `json:"importance,omitempty"`
-	Relevance  *int   `json:"relevance,omitempty"`
+	Status     KBUpdateStatus `json:"status,omitempty"`
+	Goal       string         `json:"goal,omitempty"`
+	MyRole     KBMyRole       `json:"my_role,omitempty"`
+	Note       string         `json:"note,omitempty"`
+	Importance string         `json:"importance,omitempty"`
+	Relevance  *int           `json:"relevance,omitempty"`
 	// Replaces the tags; an empty list clears them, none keeps them.
 	Tags    []string `json:"tags,omitzero"`
 	Summary string   `json:"summary,omitempty"`
@@ -6301,7 +6313,7 @@ type KBUpdateParams struct {
 }
 
 type KBUpdateResult struct {
-	ID string `json:"id"`
+	ID KBEntityID `json:"id"`
 	// The previous value of each field written (null when unset; summary is the old text, profile this extension's own
 	// profile before), for the extension's own undo.
 	Before map[string]json.RawMessage `json:"before,omitempty"`
@@ -6355,6 +6367,63 @@ type KBRecordingMeetingID string
 
 // String returns the ID as it is on the wire.
 func (v KBRecordingMeetingID) String() string { return string(v) }
+
+// KBEntityID: the id of one knowledge-base entity on kb.get, kb.day, kb.update and its result. Opaque; the hub never
+// parses it.
+type KBEntityID string
+
+// String returns the ID as it is on the wire.
+func (v KBEntityID) String() string { return string(v) }
+
+// KBProjectKind: A project's kind on kb.update: short or long.
+// A value this side does not know keeps its raw string and is not Valid.
+type KBProjectKind string
+
+const (
+	KBProjectKindShort KBProjectKind = "short"
+	KBProjectKindLong  KBProjectKind = "long"
+)
+
+// KBProjectKinds are the values of KBProjectKind, in order.
+var KBProjectKinds = []KBProjectKind{KBProjectKindShort, KBProjectKindLong}
+
+// Valid reports whether v is one of KBProjectKinds.
+func (v KBProjectKind) Valid() bool {
+	switch v {
+	case KBProjectKindShort, KBProjectKindLong:
+		return true
+	}
+	return false
+}
+
+// KBUpdateStatus: the status a kb.update writes. People use active, ignored or self; projects use active, paused,
+// done or ignored. Omitted or empty keeps the current status.
+// A value this side does not know keeps its raw string and is not Valid.
+type KBUpdateStatus string
+
+const (
+	KBUpdateStatusActive  KBUpdateStatus = "active"
+	KBUpdateStatusPaused  KBUpdateStatus = "paused"
+	KBUpdateStatusDone    KBUpdateStatus = "done"
+	KBUpdateStatusIgnored KBUpdateStatus = "ignored"
+	KBUpdateStatusSelf    KBUpdateStatus = "self"
+)
+
+// KBUpdateStatuses are the values of KBUpdateStatus, in order.
+var KBUpdateStatuses = []KBUpdateStatus{KBUpdateStatusActive, KBUpdateStatusPaused, KBUpdateStatusDone, KBUpdateStatusIgnored, KBUpdateStatusSelf}
+
+// Valid reports whether v is one of KBUpdateStatuses.
+func (v KBUpdateStatus) Valid() bool {
+	switch v {
+	case KBUpdateStatusActive, KBUpdateStatusPaused, KBUpdateStatusDone, KBUpdateStatusIgnored, KBUpdateStatusSelf:
+		return true
+	}
+	return false
+}
+
+// KBMyRole: the writer's own role in a project.
+// It is free text, not a closed set of values.
+type KBMyRole string
 
 // KBPutRecordingParams: kb.put_recording (kb.write): create or update the extension's own recording with its minutes
 // and, optionally, its transcript (docs/extensions/extensions.md "Writing recordings and minutes"). It is the

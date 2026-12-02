@@ -126,7 +126,7 @@ func TestValidateConfiguredNetworkEntryPaths(t *testing.T) {
 func TestKBUpdateStatus(t *testing.T) {
 	for _, status := range []string{"", "active", "ignored", "self"} {
 		t.Run(status, func(t *testing.T) {
-			params := KBUpdateParams{Kind: "people", ID: "person", Status: status}
+			params := KBUpdateParams{Kind: "people", ID: "person", Status: KBUpdateStatus(status)}
 			if err := Validate("KBUpdateParams", params); err != nil {
 				t.Fatalf("status %q: %v", status, err)
 			}
@@ -135,10 +135,30 @@ func TestKBUpdateStatus(t *testing.T) {
 				t.Fatal(err)
 			}
 			var decoded KBUpdateParams
-			if err := json.Unmarshal(raw, &decoded); err != nil || decoded.Status != status {
+			if err := json.Unmarshal(raw, &decoded); err != nil || string(decoded.Status) != status {
 				t.Fatalf("status round trip: %+v, %v", decoded, err)
 			}
 		})
+	}
+}
+
+func TestKBUpdateUnknownEnumsKeepRawStrings(t *testing.T) {
+	// A newer peer's values are not errors: they decode losslessly, report not Valid, and encode to the same bytes.
+	const raw = `{"kind":"future-kind","id":"p1","project_kind":"sprint","status":"archived","my_role":"any words"}`
+	var p KBUpdateParams
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Kind.Valid() || p.ProjectKind.Valid() || p.Status.Valid() {
+		t.Fatalf("unknown values must not be Valid: %+v", p)
+	}
+	if string(p.Kind) != "future-kind" || string(p.ProjectKind) != "sprint" || string(p.Status) != "archived" ||
+		string(p.MyRole) != "any words" || p.ID != KBEntityID("p1") {
+		t.Fatalf("unknown values did not survive as raw strings: %+v", p)
+	}
+	out, err := json.Marshal(p)
+	if err != nil || string(out) != raw {
+		t.Fatalf("wire = %s, %v, want %s", out, err, raw)
 	}
 }
 

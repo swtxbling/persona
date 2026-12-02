@@ -64,7 +64,9 @@
     },
     "KBKind": {
       "type": "string",
-      "enum": ["projects", "chats", "people", "docs", "meetings", "events", "recordings", "topics"]
+      "enum": ["projects", "chats", "people", "docs", "meetings", "events", "recordings", "topics"],
+      "x-enum": "closed",
+      "description": "The kind of one knowledge-base entity."
     },
     "KBErrorCode": {
       "description": "error.code of a knowledge-base call besides permission_denied (data {scope}, the one missing): invalid_params, not_found, assistant_offline (the manager is away), kb_unavailable (not open yet), conflict (kb.update touches fields the user or another extension holds; data KBConflict, nothing was written). assistant_offline and kb_unavailable are worth trying again; conflict is for the user to decide. deleted: kb.put_recording of a recording the user deleted, which is not made again.",
@@ -189,7 +191,7 @@
       "additionalProperties": false,
       "properties": {
         "kind": {"$ref": "#/$defs/KBKind"},
-        "id": {"type": "string", "minLength": 1},
+        "id": {"$ref": "#/$defs/KBEntityID"},
         "recent_chars": {"type": "integer", "minimum": 0, "maximum": 20000, "x-go-pointer": true}
       },
       "required": ["kind", "id"]
@@ -438,7 +440,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "id": {"type": "string", "minLength": 1},
+        "id": {"$ref": "#/$defs/KBEntityID"},
         "day": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "description": "YYYY-MM-DD, a real date (the hub refuses 2026-13-45)."}
       },
       "required": ["id", "day"]
@@ -498,7 +500,7 @@
       "additionalProperties": false,
       "properties": {
         "kind": {"$ref": "#/$defs/KBKind"},
-        "id": {"type": "string", "minLength": 1},
+        "id": {"$ref": "#/$defs/KBEntityID"},
         "pinned": {"type": "string", "x-go-pointer": true, "description": "Confirmed facts automatic writes cannot replace; an empty string clears them."},
         "lock": {"type": "boolean", "x-go-pointer": true, "description": "Whether an importance / relevance given here is kept from automatic tagging (default true)."},
         "remove_people": {"type": "array", "items": {"type": "string"}},
@@ -506,10 +508,10 @@
         "remove_aliases": {"type": "array", "items": {"type": "string"}},
         "remove_projects": {"type": "array", "items": {"type": "string"}},
         "name": {"type": "string"},
-        "project_kind": {"type": "string", "description": "A project's: short or long."},
-        "status": {"type": "string", "description": "People: active, ignored or self; other values are rejected by kb.update. Projects: active, paused, done or ignored. Omitted or empty keeps the current status; active restores a person."},
+        "project_kind": {"$ref": "#/$defs/KBProjectKind", "description": "A project's: short or long."},
+        "status": {"$ref": "#/$defs/KBUpdateStatus", "description": "People: active, ignored or self; other values are rejected by kb.update. Projects: active, paused, done or ignored. Omitted or empty keeps the current status; active restores a person."},
         "goal": {"type": "string"},
-        "my_role": {"type": "string"},
+        "my_role": {"$ref": "#/$defs/KBMyRole"},
         "note": {"type": "string"},
         "importance": {"type": "string"},
         "relevance": {"type": "integer", "minimum": 0, "maximum": 100, "x-go-pointer": true},
@@ -532,7 +534,7 @@
     "KBUpdateResult": {
       "type": "object",
       "properties": {
-        "id": {"type": "string"},
+        "id": {"$ref": "#/$defs/KBEntityID"},
         "before": {"type": "object", "additionalProperties": {}, "description": "The previous value of each field written (null when unset; summary is the old text, profile this extension's own profile before), for the extension's own undo."},
         "ignored": {"type": "array", "items": {"$ref": "#/$defs/KBIgnoredField"}, "description": "Fields the update carried that its kind does not use (a person's summary and log, for one), and links to make that the user removed: not applied, each with why."}
       },
@@ -563,6 +565,29 @@
       "type": "string",
       "x-id": "KBRecordingMeetingID",
       "description": "A calendar item's or imported meeting's id in the knowledge base."
+    },
+    "KBEntityID": {
+      "type": "string",
+      "minLength": 1,
+      "x-id": "KBEntityID",
+      "description": "The id of one knowledge-base entity on kb.get, kb.day, kb.update and its result. Opaque; the hub never parses it."
+    },
+    "KBProjectKind": {
+      "type": "string",
+      "enum": ["short", "long"],
+      "x-enum": "closed",
+      "description": "A project's kind on kb.update: short or long."
+    },
+    "KBUpdateStatus": {
+      "type": "string",
+      "enum": ["active", "paused", "done", "ignored", "self"],
+      "x-enum": "closed",
+      "description": "The status a kb.update writes. People use active, ignored or self; projects use active, paused, done or ignored. Omitted or empty keeps the current status."
+    },
+    "KBMyRole": {
+      "type": "string",
+      "x-text": "KBMyRole",
+      "description": "The writer's own role in a project."
     },
     "KBPutRecordingParams": {
       "description": "kb.put_recording (kb.write): create or update the extension's own recording with its minutes and, optionally, its transcript (docs/extensions/extensions.md \"Writing recordings and minutes\"). It is the extension's: no other extension may write it, and no extension a recording the phone uploaded (permission_denied). The same params again change nothing; a recording the user deleted is not made again (deleted). A recording with minutes is kept past recording_days, its minutes until minutes_days.",

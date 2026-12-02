@@ -131,7 +131,7 @@ func TestTheKnowledgeBaseFromTheSDK(t *testing.T) {
 	h.Answer("kb.list", func(raw json.RawMessage) (any, error) {
 		var p wire.KBListParams
 		_ = json.Unmarshal(raw, &p)
-		return wire.KBListResult{Items: []wire.KBEntry{{Kind: p.Kind, ID: "example", Name: "Example", Relevance: 50,
+		return wire.KBListResult{Items: []wire.KBEntry{{Kind: string(p.Kind), ID: "example", Name: "Example", Relevance: 50,
 			Updated: time.Date(2026, 11, 4, 9, 0, 0, 0, time.UTC)}}, Tags: []string{}, Total: 1}, nil
 	})
 	got, err := c.hub.KBList(context.Background(), wire.KBListParams{Kind: wire.KBKindProjects, Limit: 10})

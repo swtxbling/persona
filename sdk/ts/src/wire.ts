@@ -6329,8 +6329,26 @@ export interface KBSentMarkersResult {
   next_after?: number;
 }
 
-export type KBKind = "projects" | "chats" | "people" | "docs" | "meetings" | "events" | "recordings" | "topics" | (string & {});
-export const KBKINDS = ["projects", "chats", "people", "docs", "meetings", "events", "recordings", "topics"] as const;
+/**
+ * The kind of one knowledge-base entity.
+ */
+export type KBKind = "projects" | "chats" | "people" | "docs" | "meetings" | "events" | "recordings" | "topics";
+export const KBKINDS: readonly KBKind[] = ["projects", "chats", "people", "docs", "meetings", "events", "recordings", "topics"];
+
+/** A KBKind this app does not know, kept as it came. */
+export interface UnknownKBKind {
+  unknown: string;
+}
+
+/** A raw KBKind: one this app knows, or UnknownKBKind with the raw value. */
+export function parseKBKind(raw: string): KBKind | UnknownKBKind {
+  const known = KBKINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBKind = { unknown: raw };
+  return unknown;
+}
 
 /**
  * error.code of a knowledge-base call besides permission_denied (data {scope}, the one missing): invalid_params,
@@ -6482,7 +6500,7 @@ export interface KBRecentResult {
  */
 export interface KBGetParams {
   kind: KBKind;
-  id: string;
+  id: KBEntityID;
   recent_chars?: number;
 }
 
@@ -6781,7 +6799,7 @@ export interface KBRecordingSegment {
  * kb.day: a chat's messages of one day in the knowledge base's time zone.
  */
 export interface KBDayParams {
-  id: string;
+  id: KBEntityID;
   /** YYYY-MM-DD, a real date (the hub refuses 2026-13-45). */
   day: string;
 }
@@ -6842,7 +6860,7 @@ export interface KBHit {
  */
 export interface KBUpdateParams {
   kind: KBKind;
-  id: string;
+  id: KBEntityID;
   /** Confirmed facts automatic writes cannot replace; an empty string clears them. */
   pinned?: string;
   /** Whether an importance / relevance given here is kept from automatic tagging (default true). */
@@ -6853,14 +6871,14 @@ export interface KBUpdateParams {
   remove_projects?: string[];
   name?: string;
   /** A project's: short or long. */
-  project_kind?: string;
+  project_kind?: KBProjectKind;
   /**
    * People: active, ignored or self; other values are rejected by kb.update. Projects: active, paused, done or
    * ignored. Omitted or empty keeps the current status; active restores a person.
    */
-  status?: string;
+  status?: KBUpdateStatus;
   goal?: string;
-  my_role?: string;
+  my_role?: KBMyRole;
   note?: string;
   importance?: string;
   relevance?: number;
@@ -6892,7 +6910,7 @@ export interface KBUpdateParams {
 }
 
 export interface KBUpdateResult {
-  id: string;
+  id: KBEntityID;
   /**
    * The previous value of each field written (null when unset; summary is the old text, profile this extension's own
    * profile before), for the extension's own undo.
@@ -6961,6 +6979,63 @@ export type KBRecordingMeetingID = string & { readonly __brand: "KBRecordingMeet
 export function kBRecordingMeetingID(raw: string): KBRecordingMeetingID {
   return raw as KBRecordingMeetingID;
 }
+
+/**
+ * The id of one knowledge-base entity on kb.get, kb.day, kb.update and its result. Opaque; the hub never parses it.
+ */
+export type KBEntityID = string & { readonly __brand: "KBEntityID" };
+/** A KBEntityID from its raw string. */
+export function kBEntityID(raw: string): KBEntityID {
+  return raw as KBEntityID;
+}
+
+/**
+ * A project's kind on kb.update: short or long.
+ */
+export type KBProjectKind = "short" | "long";
+export const KBPROJECT_KINDS: readonly KBProjectKind[] = ["short", "long"];
+
+/** A KBProjectKind this app does not know, kept as it came. */
+export interface UnknownKBProjectKind {
+  unknown: string;
+}
+
+/** A raw KBProjectKind: one this app knows, or UnknownKBProjectKind with the raw value. */
+export function parseKBProjectKind(raw: string): KBProjectKind | UnknownKBProjectKind {
+  const known = KBPROJECT_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBProjectKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The status a kb.update writes. People use active, ignored or self; projects use active, paused, done or ignored.
+ * Omitted or empty keeps the current status.
+ */
+export type KBUpdateStatus = "active" | "paused" | "done" | "ignored" | "self";
+export const KBUPDATE_STATUSES: readonly KBUpdateStatus[] = ["active", "paused", "done", "ignored", "self"];
+
+/** A KBUpdateStatus this app does not know, kept as it came. */
+export interface UnknownKBUpdateStatus {
+  unknown: string;
+}
+
+/** A raw KBUpdateStatus: one this app knows, or UnknownKBUpdateStatus with the raw value. */
+export function parseKBUpdateStatus(raw: string): KBUpdateStatus | UnknownKBUpdateStatus {
+  const known = KBUPDATE_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBUpdateStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The writer's own role in a project. Free text, not a closed set.
+ */
+export type KBMyRole = string;
 
 /**
  * kb.put_recording (kb.write): create or update the extension's own recording with its minutes and, optionally, its

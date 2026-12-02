@@ -6516,22 +6516,100 @@ type KBForgottenEvent struct {
 	Source string `json:"source"`
 }
 
+// TodoID: A to-do, as the hub names it.
+type TodoID string
+
+// String returns the ID as it is on the wire.
+func (v TodoID) String() string { return string(v) }
+
+// MachineID: A computer that runs a node, as the hub names it.
+type MachineID string
+
+// String returns the ID as it is on the wire.
+func (v MachineID) String() string { return string(v) }
+
+// SessionID: an Agent session, as its machine names it. Opaque: never parsed.
+type SessionID string
+
+// String returns the ID as it is on the wire.
+func (v SessionID) String() string { return string(v) }
+
+// TodoEventChatID: the opaque chat id in a to-do's thread binding.
+type TodoEventChatID string
+
+// String returns the ID as it is on the wire.
+func (v TodoEventChatID) String() string { return string(v) }
+
+// TodoEventThreadID: the opaque thread id in a to-do's thread binding.
+type TodoEventThreadID string
+
+// String returns the ID as it is on the wire.
+func (v TodoEventThreadID) String() string { return string(v) }
+
+// TodoEventDecisionID: the opaque id of a decision on a to-do.
+type TodoEventDecisionID string
+
+// String returns the ID as it is on the wire.
+func (v TodoEventDecisionID) String() string { return string(v) }
+
+// TodoEventResponsibleKind: the kind of external responsible party on a to-do.
+// A value this side does not know keeps its raw string and is not Valid.
+type TodoEventResponsibleKind string
+
+const (
+	TodoEventResponsibleKindSession TodoEventResponsibleKind = "session"
+	TodoEventResponsibleKindPerson  TodoEventResponsibleKind = "person"
+)
+
+// TodoEventResponsibleKinds are the values of TodoEventResponsibleKind, in order.
+var TodoEventResponsibleKinds = []TodoEventResponsibleKind{TodoEventResponsibleKindSession, TodoEventResponsibleKindPerson}
+
+// Valid reports whether v is one of TodoEventResponsibleKinds.
+func (v TodoEventResponsibleKind) Valid() bool {
+	switch v {
+	case TodoEventResponsibleKindSession, TodoEventResponsibleKindPerson:
+		return true
+	}
+	return false
+}
+
+// TodoChangedEventKind: what a to-do is: concern for something the owner raised in the main conversation; left out
+// for an ordinary to-do or task.
+// A value this side does not know keeps its raw string and is not Valid.
+type TodoChangedEventKind string
+
+const (
+	TodoChangedEventKindConcern TodoChangedEventKind = "concern"
+)
+
+// TodoChangedEventKinds are the values of TodoChangedEventKind, in order.
+var TodoChangedEventKinds = []TodoChangedEventKind{TodoChangedEventKindConcern}
+
+// Valid reports whether v is one of TodoChangedEventKinds.
+func (v TodoChangedEventKind) Valid() bool {
+	switch v {
+	case TodoChangedEventKindConcern:
+		return true
+	}
+	return false
+}
+
 // TodoEventThread: the chat thread a to-do is bound to: the channel it lives on (feishu…), the chat and the thread in
 // it, and the title shown for it.
 type TodoEventThread struct {
-	Channel  string `json:"channel"`
-	ChatID   string `json:"chat_id"`
-	ThreadID string `json:"thread_id"`
-	Title    string `json:"title"`
+	Channel  string            `json:"channel"`
+	ChatID   TodoEventChatID   `json:"chat_id"`
+	ThreadID TodoEventThreadID `json:"thread_id"`
+	Title    string            `json:"title"`
 }
 
 // TodoEventResponsible: an external responsible party on a to-do that is not a Persona-started agent: a long-running
 // session or a person, with optional machine_id and session_id hints.
 type TodoEventResponsible struct {
-	Kind      string `json:"kind"`
-	Name      string `json:"name"`
-	MachineID string `json:"machine_id,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
+	Kind      TodoEventResponsibleKind `json:"kind"`
+	Name      string                   `json:"name"`
+	MachineID MachineID                `json:"machine_id,omitempty"`
+	SessionID SessionID                `json:"session_id,omitempty"`
 }
 
 // TodoEventExternalRunID: the opaque workflow run identifier within source.
@@ -6608,12 +6686,12 @@ type TodoListCounts struct {
 // never on its own; kind is left out for a to-do or a task and never changes. Notes, agents and decisions changing do
 // not send it (decisions have event.todo.decision). Read the to-do again if it matters.
 type TodoChangedEvent struct {
-	ID          string                `json:"id"`
+	ID          TodoID                `json:"id"`
 	Title       string                `json:"title"`
 	Thread      *TodoEventThread      `json:"thread,omitempty"`
 	Done        bool                  `json:"done,omitempty"`
 	Supervisor  string                `json:"supervisor,omitempty"`
-	Kind        string                `json:"kind,omitempty"`
+	Kind        TodoChangedEventKind  `json:"kind,omitempty"`
 	Responsible *TodoEventResponsible `json:"responsible,omitempty"`
 	ExternalRun *TodoEventExternalRun `json:"external_run,omitempty"`
 	What        string                `json:"what"`
@@ -6625,12 +6703,12 @@ type TodoChangedEvent struct {
 // in the to-do's chat thread), reported (what the main conversation told the owner of a concern's outcome, as choice;
 // it closes the concern).
 type TodoEventDecision struct {
-	ID           string `json:"id"`
-	Question     string `json:"question"`
-	Choice       string `json:"choice"`
-	Reason       string `json:"reason,omitempty"`
-	Source       string `json:"source"`
-	SupersedesID string `json:"supersedes_id,omitempty"`
+	ID           TodoEventDecisionID `json:"id"`
+	Question     string              `json:"question"`
+	Choice       string              `json:"choice"`
+	Reason       string              `json:"reason,omitempty"`
+	Source       string              `json:"source"`
+	SupersedesID TodoEventDecisionID `json:"supersedes_id,omitempty"`
 }
 
 // TodoDecisionEvent: event.todo.decision: a decision was written on a to-do, whatever its source (a decision from the
@@ -6638,7 +6716,7 @@ type TodoEventDecision struct {
 // for each decision written, not for one marked superseded later. title and thread are the to-do's now; thread is
 // left out when it has none.
 type TodoDecisionEvent struct {
-	ID       string            `json:"id"`
+	ID       TodoID            `json:"id"`
 	Title    string            `json:"title"`
 	Thread   *TodoEventThread  `json:"thread,omitempty"`
 	Decision TodoEventDecision `json:"decision"`

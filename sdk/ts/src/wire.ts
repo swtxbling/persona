@@ -7150,13 +7150,110 @@ export interface KBForgottenEvent {
 }
 
 /**
+ * A to-do, as the hub names it.
+ */
+export type TodoID = string & { readonly __brand: "TodoID" };
+/** A TodoID from its raw string. */
+export function todoID(raw: string): TodoID {
+  return raw as TodoID;
+}
+
+/**
+ * A computer that runs a node, as the hub names it.
+ */
+export type MachineID = string & { readonly __brand: "MachineID" };
+/** A MachineID from its raw string. */
+export function machineID(raw: string): MachineID {
+  return raw as MachineID;
+}
+
+/**
+ * An Agent session, as its machine names it. Opaque: never parsed.
+ */
+export type SessionID = string & { readonly __brand: "SessionID" };
+/** A SessionID from its raw string. */
+export function sessionID(raw: string): SessionID {
+  return raw as SessionID;
+}
+
+/**
+ * The opaque chat id in a to-do's thread binding.
+ */
+export type TodoEventChatID = string & { readonly __brand: "TodoEventChatID" };
+/** A TodoEventChatID from its raw string. */
+export function todoEventChatID(raw: string): TodoEventChatID {
+  return raw as TodoEventChatID;
+}
+
+/**
+ * The opaque thread id in a to-do's thread binding.
+ */
+export type TodoEventThreadID = string & { readonly __brand: "TodoEventThreadID" };
+/** A TodoEventThreadID from its raw string. */
+export function todoEventThreadID(raw: string): TodoEventThreadID {
+  return raw as TodoEventThreadID;
+}
+
+/**
+ * The opaque id of a decision on a to-do.
+ */
+export type TodoEventDecisionID = string & { readonly __brand: "TodoEventDecisionID" };
+/** A TodoEventDecisionID from its raw string. */
+export function todoEventDecisionID(raw: string): TodoEventDecisionID {
+  return raw as TodoEventDecisionID;
+}
+
+/**
+ * The kind of external responsible party on a to-do.
+ */
+export type TodoEventResponsibleKind = "session" | "person";
+export const TODO_EVENT_RESPONSIBLE_KINDS: readonly TodoEventResponsibleKind[] = ["session", "person"];
+
+/** A TodoEventResponsibleKind this app does not know, kept as it came. */
+export interface UnknownTodoEventResponsibleKind {
+  unknown: string;
+}
+
+/** A raw TodoEventResponsibleKind: one this app knows, or UnknownTodoEventResponsibleKind with the raw value. */
+export function parseTodoEventResponsibleKind(raw: string): TodoEventResponsibleKind | UnknownTodoEventResponsibleKind {
+  const known = TODO_EVENT_RESPONSIBLE_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownTodoEventResponsibleKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * What a to-do is: concern for something the owner raised in the main conversation; left out for an ordinary to-do or
+ * task.
+ */
+export type TodoChangedEventKind = "concern";
+export const TODO_CHANGED_EVENT_KINDS: readonly TodoChangedEventKind[] = ["concern"];
+
+/** A TodoChangedEventKind this app does not know, kept as it came. */
+export interface UnknownTodoChangedEventKind {
+  unknown: string;
+}
+
+/** A raw TodoChangedEventKind: one this app knows, or UnknownTodoChangedEventKind with the raw value. */
+export function parseTodoChangedEventKind(raw: string): TodoChangedEventKind | UnknownTodoChangedEventKind {
+  const known = TODO_CHANGED_EVENT_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownTodoChangedEventKind = { unknown: raw };
+  return unknown;
+}
+
+/**
  * The chat thread a to-do is bound to: the channel it lives on (feishu…), the chat and the thread in it, and the
  * title shown for it.
  */
 export interface TodoEventThread {
   channel: string;
-  chat_id: string;
-  thread_id: string;
+  chat_id: TodoEventChatID;
+  thread_id: TodoEventThreadID;
   title: string;
 }
 
@@ -7165,10 +7262,10 @@ export interface TodoEventThread {
  * with optional machine_id and session_id hints.
  */
 export interface TodoEventResponsible {
-  kind: string;
+  kind: TodoEventResponsibleKind;
   name: string;
-  machine_id?: string;
-  session_id?: string;
+  machine_id?: MachineID;
+  session_id?: SessionID;
 }
 
 /**
@@ -7253,12 +7350,12 @@ export interface TodoListCounts {
  * not send it (decisions have event.todo.decision). Read the to-do again if it matters.
  */
 export interface TodoChangedEvent {
-  id: string;
+  id: TodoID;
   title: string;
   thread?: TodoEventThread;
   done?: boolean;
   supervisor?: string;
-  kind?: string;
+  kind?: TodoChangedEventKind;
   responsible?: TodoEventResponsible;
   external_run?: TodoEventExternalRun;
   what: string;
@@ -7272,12 +7369,12 @@ export interface TodoChangedEvent {
  * concern).
  */
 export interface TodoEventDecision {
-  id: string;
+  id: TodoEventDecisionID;
   question: string;
   choice: string;
   reason?: string;
   source: string;
-  supersedes_id?: string;
+  supersedes_id?: TodoEventDecisionID;
 }
 
 /**
@@ -7287,7 +7384,7 @@ export interface TodoEventDecision {
  * none.
  */
 export interface TodoDecisionEvent {
-  id: string;
+  id: TodoID;
   title: string;
   thread?: TodoEventThread;
   decision: TodoEventDecision;

@@ -273,11 +273,23 @@ const (
 // moment, so "put off until" is one rule for both.
 var somedayNoDate = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
 
+// cancelled reports whether the to-do was cancelled (explicitly, via legacy review verdict, or canonical lifecycle).
+func (f Facts) cancelled() bool {
+	return f.CancelledAt != nil || f.DoneBy == doneByCancelled ||
+		f.DoneBy == doneByReview && f.Supervision != nil && f.Supervision.State == reviewCancelled ||
+		f.Canonical != nil && f.Canonical.Lifecycle == "cancelled"
+}
+
+func (f Facts) isFailedStart() bool {
+	return !f.cancelled() && (f.StartError != "" || f.Canonical != nil && f.Canonical.ExecutionState == "start_failed")
+}
+
 // closed: the to-do's lifecycle is closed. A failed start keeps done_at as stored but reads as open, unless its work
-// finished in a related to-do (6.2 invariant 1; #10226).
+// is covered by a related to-do (6.2 invariant 1; #10226).
 func (f *Facts) closed() bool {
 	if f.Canonical != nil {
-		return f.Canonical.Lifecycle == "closed" || f.Canonical.Lifecycle == "cancelled"
+		return f.Canonical.Lifecycle == "closed" || f.Canonical.Lifecycle == "cancelled" ||
+			(f.Canonical.ExecutionState == "start_failed" && f.Superseded)
 	}
 	return f.DoneAt != nil && (f.StartError == "" || f.Superseded)
 }
@@ -316,10 +328,10 @@ var (
 	relatedTitleDrop = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`[\s\p{Z}\p{P}\p{S}]+`) })
 )
 
-// RelatedKeys are the keys that make two to-dos the same piece of work in the legacy view: the same PR, the same issue number in the
-// title, the same title without case, spaces and punctuation (six characters or more), the same plan
-// (docs/assistant/todo-status-sop.md "Related to-dos").
-func RelatedKeys(f Facts) []string {
+// WorkRelatedKeys are the work-identity keys shared across retries of the same task: the same PR, the same issue number
+// in the title, or the same title without case, spaces and punctuation (six characters or more). Unlike RelatedKeys, it
+// omits plan_id so a running sibling in a multi-task plan does not mask another sibling's launch failure.
+func WorkRelatedKeys(f Facts) []string {
 	var keys []string
 	if pr := normalizePRURL(f.PRURL); pr != "" {
 		keys = append(keys, "pr:"+pr)
@@ -330,60 +342,94 @@ func RelatedKeys(f Facts) []string {
 	if title := relatedTitleDrop().ReplaceAllString(strings.ToLower(f.Title), ""); utf8.RuneCountInString(title) >= 6 {
 		keys = append(keys, "title:"+title)
 	}
+	return keys
+}
+
+// RelatedKeys are the keys that make two to-dos the same piece of work in the legacy view: the same PR, the same issue number in the
+// title, the same title without case, spaces and punctuation (six characters or more), the same plan
+// (docs/assistant/todo-status-sop.md "Related to-dos").
+func RelatedKeys(f Facts) []string {
+	keys := WorkRelatedKeys(f)
 	if f.PlanID != "" {
 		keys = append(keys, "plan:"+f.PlanID)
 	}
 	return keys
 }
 
-// Superseded are the failed starts of list whose work finished in a related to-do (supersededFailedStarts). It reads
-// only each to-do's id, title, pr_url, plan_id, done_at, start_error and kind: a caller that works out the views of a
-// part of a list sets Superseded from the whole list's (relate keeps it), so they read as the whole list's views do.
+// Superseded are the failed starts of list whose work is covered by a related finished or active to-do
+// (supersededFailedStarts). It reads only each to-do's id, title, pr_url, plan_id, done_at, done_by, cancelled_at,
+// supervision state, canonical state, start_error and kind: a caller that works out the views of a part of a list sets
+// Superseded from the whole list's (relate keeps it), so they read as the whole list's views do.
 func Superseded(list []Facts) map[string]bool { return supersededFailedStarts(list) }
 
-// supersededFailedStarts are the failed starts related to a to-do that really finished (closed without a start
-// error): the work got done another way, so nothing is left to retry (#3713). Related to-dos chain; closed and open
-// ones never relate, and an open concern relates to nothing.
+// supersededFailedStarts are the failed starts related to a non-cancelled, non-failed-start to-do that either finished
+// (matched on RelatedKeys, including plan_id for legacy #3713 groupings) or is actively open for the same work (matched
+// on WorkRelatedKeys so a running sibling in a multi-task plan never masks another sibling's launch failure). Open
+// concerns never supersede a failed start.
 func supersededFailedStarts(list []Facts) map[string]bool {
-	parent := map[string]string{}
-	for _, f := range list {
-		parent[f.ID] = f.ID
-	}
-	var find func(string) string
-	find = func(id string) string {
-		r := id
-		for parent[r] != r {
-			r = parent[r]
+	newUF := func() (func(string) string, func(string, string)) {
+		parent := make(map[string]string, len(list))
+		for _, f := range list {
+			parent[f.ID] = f.ID
 		}
-		parent[id] = r
-		return r
+		var find func(string) string
+		find = func(id string) string {
+			r := id
+			for parent[r] != r {
+				r = parent[r]
+			}
+			parent[id] = r
+			return r
+		}
+		return find, func(a, b string) { parent[find(a)] = find(b) }
 	}
-	owner := map[string]string{}
+
+	closedFind, closedUnion := newUF()
+	closedOwner := map[string]string{}
+	workFind, workUnion := newUF()
+	workOwner := map[string]string{}
 	for _, f := range list {
+		if f.cancelled() {
+			continue
+		}
+		if f.DoneAt != nil {
+			for _, k := range RelatedKeys(f) {
+				if other, ok := closedOwner[k]; ok {
+					closedUnion(f.ID, other)
+				} else {
+					closedOwner[k] = f.ID
+				}
+			}
+		}
 		if f.DoneAt == nil && f.Kind == kindConcern {
 			continue
 		}
-		side := "o"
-		if f.DoneAt != nil {
-			side = "c"
-		}
-		for _, k := range RelatedKeys(f) {
-			if other, ok := owner[side+"|"+k]; ok {
-				parent[find(f.ID)] = find(other)
+		for _, k := range WorkRelatedKeys(f) {
+			if other, ok := workOwner[k]; ok {
+				workUnion(f.ID, other)
 			} else {
-				owner[side+"|"+k] = f.ID
+				workOwner[k] = f.ID
 			}
 		}
 	}
-	finished := map[string]bool{}
+
+	closedFinished := map[string]bool{}
+	workCovered := map[string]bool{}
 	for _, f := range list {
-		if f.DoneAt != nil && f.StartError == "" {
-			finished[find(f.ID)] = true
+		if f.cancelled() || f.isFailedStart() {
+			continue
+		}
+		if f.DoneAt != nil {
+			closedFinished[closedFind(f.ID)] = true
+			workCovered[workFind(f.ID)] = true
+		} else if f.Kind != kindConcern {
+			workCovered[workFind(f.ID)] = true
 		}
 	}
+
 	out := map[string]bool{}
 	for _, f := range list {
-		if f.StartError != "" && finished[find(f.ID)] {
+		if f.isFailedStart() && (f.DoneAt != nil && closedFinished[closedFind(f.ID)] || workCovered[workFind(f.ID)]) {
 			out[f.ID] = true
 		}
 	}

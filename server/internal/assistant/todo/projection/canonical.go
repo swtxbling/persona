@@ -36,6 +36,8 @@ func (r *reading) canonicalPlace() placement {
 	externalDone := external && f.ExternalRun.Status == assistantwire.TodoExternalRunStatusDone
 	externalSeen := externalDone && r.seenSince(f.ExternalRun.UpdatedAt)
 	switch {
+	case state.ExecutionState == "start_failed" && f.Superseded:
+		section = "done"
 	case external && externalRunActive(f):
 		section = "working"
 	case externalDone:
@@ -102,6 +104,8 @@ func (r *reading) canonicalPlace() placement {
 		p.Since = utc(r.completionTime())
 		p.Seen = r.seenSince(p.Since)
 		switch {
+		case state.ExecutionState == "start_failed" && f.Superseded:
+			p.Reason, p.Line = assistantwire.TodoReasonSuperseded, line(assistantwire.TodoLineKeySuperseded)
 		case section == "cancelled":
 			p.Line = line(assistantwire.TodoLineKeyCanceled, "reason", cancelNote(f))
 		case state.CloseReason == "concern_reported":

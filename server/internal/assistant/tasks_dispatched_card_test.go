@@ -256,21 +256,16 @@ func TestAutomaticAdmissionFailureAndRetrySharePlanCard(t *testing.T) {
 		t.Fatal("refused admission created work")
 	}
 	items, err := s.rawFeed(ctx, "conv1", time.Time{})
-	if err != nil || len(items) != 1 || items[0].Kind != feedPlan {
-		t.Fatalf("expected a stored failure card: %+v %v", items, err)
-	}
-	first := items[0]
-	failed := dispatchedCardPlan(t, first)
-	if failed.State != planStarted || failed.Start != nil || len(failed.Tasks) != 1 || failed.Tasks[0].TodoID != "" {
-		t.Fatalf("expected a failed handoff without a to-do or Start controls: %+v", failed)
-	}
-	reason := failed.Tasks[0].Error
-	if !strings.Contains(reason, "overlaps an existing task") || strings.Contains(reason, old.ID) || strings.Contains(reason, "agent_send") {
-		t.Fatalf("expected the overlap reason without internal details: %q", reason)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("pre-admission refusal should not add a failure card to the feed: %+v %v", items, err)
 	}
 	pendingPath := "/api/v1/task-plans?conversation=conv1"
 	if pending := listedTaskPlans(t, request(s, http.MethodGet, pendingPath, "")); len(pending) != 0 {
-		t.Fatalf("failed admission should not ask for Start: %+v", pending)
+		t.Fatalf("refused admission should not ask for Start: %+v", pending)
+	}
+	plans, err := s.conversationPlans(ctx, "conv1")
+	if err != nil || len(plans) != 1 || plans[0].State != planDismissed || !planAutomaticStartFailed(plans[0]) {
+		t.Fatalf("refused draft should be quietly dismissed with automaticStartFailed set: %+v %v", plans, err)
 	}
 
 	since := time.Now().UTC()
@@ -280,21 +275,20 @@ func TestAutomaticAdmissionFailureAndRetrySharePlanCard(t *testing.T) {
 	args["distinct_from"] = []TaskDistinctFrom{{TodoID: old.ID, Reason: distinctEvidence + " keeps the compiler changes isolated."}}
 	args["out_of_bounds"] = []string{"Leave all existing checkouts alone."}
 	started, refused := tool(t, s, "task_plan", briefTask(args))
-	if refused || !strings.Contains(started, "automatic start initiated") || planID(t, started) != failed.ID {
-		t.Fatalf("retry did not start the same plan: %t %s", refused, started)
+	if refused || !strings.Contains(started, "automatic start initiated") {
+		t.Fatalf("retry did not start cleanly: %t %s", refused, started)
 	}
+	startedPlanID := planID(t, started)
 	waitFor(t, "the retried Agent to link", func() bool {
-		retried, ok := todoByTitle(s, failed.Tasks[0].Title)
+		retried, ok := todoByTitle(s, plans[0].Tasks[0].Title)
 		return ok && len(retried.Agents) == 1
 	})
-	retried, _ := todoByTitle(s, failed.Tasks[0].Title)
-	if todoCount(s) != 2 || len(startsOf(f)) != 1 || retried.PlanID != failed.ID || retried.Agents[0].SessionID == oldSession {
-		t.Fatalf("retry should link one new Agent to the original plan: %+v", retried)
+	retried, _ := todoByTitle(s, plans[0].Tasks[0].Title)
+	if todoCount(s) != 2 || len(startsOf(f)) != 1 || retried.PlanID != startedPlanID || retried.Agents[0].SessionID == oldSession {
+		t.Fatalf("retry should link one new Agent to the admitted plan: %+v", retried)
 	}
 
-	// Linking records the dispatch with Postgres's clock. The feed's upper bound uses the manager's clock.
-	// Both clocks must reach the update before checking the incremental window against the original card.
-	updated, err := st.TaskPlan(ctx, failed.ID)
+	updated, err := st.TaskPlan(ctx, startedPlanID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,9 +308,9 @@ func TestAutomaticAdmissionFailureAndRetrySharePlanCard(t *testing.T) {
 			}
 			cards++
 			plan := dispatchedCardPlan(t, item)
-			if item.ID != first.ID || !item.At.Equal(first.At) || plan.ID != failed.ID || plan.State != planStarted ||
+			if plan.ID != startedPlanID || plan.State != planStarted ||
 				plan.Start != nil || len(plan.Tasks) != 1 || plan.Tasks[0].TodoID != retried.ID || plan.Tasks[0].Error != "" {
-				t.Fatalf("feed %q did not replace the failure at its original slot: %+v", query, plan)
+				t.Fatalf("feed %q did not show only the admitted handoff: %+v", query, plan)
 			}
 		}
 		if cards != 1 {
@@ -347,15 +341,15 @@ func TestAutomaticAdmissionCancellationAfterSaveSettlesCard(t *testing.T) {
 	}
 	w := request(s, http.MethodGet, "/api/v1/assistant/conversations/conv1/feed", "")
 	var body struct{ Items []FeedItem }
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil || len(body.Items) != 1 || body.Items[0].Kind != feedPlan {
-		t.Fatalf("expected a failure card after cancellation: %d %s", w.Code, w.Body)
-	}
-	p := dispatchedCardPlan(t, body.Items[0])
-	if p.State != planStarted || p.Start != nil || len(p.Tasks) != 1 || p.Tasks[0].TodoID != "" || p.Tasks[0].Error == "" {
-		t.Fatalf("cancelled admission left an unsettled card: %+v", p)
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil || len(body.Items) != 0 {
+		t.Fatalf("cancelled pre-admission draft should not leave a failure card in the feed: %d %s", w.Code, w.Body)
 	}
 	pending := listedTaskPlans(t, request(s, http.MethodGet, "/api/v1/task-plans?conversation=conv1", ""))
 	if len(pending) != 0 {
 		t.Fatalf("cancelled automatic admission should not ask for Start: %+v", pending)
+	}
+	plans, err := s.conversationPlans(t.Context(), "conv1")
+	if err != nil || len(plans) != 1 || plans[0].State != planDismissed || !planAutomaticStartFailed(plans[0]) {
+		t.Fatalf("cancelled draft should be retired as dismissed: %+v %v", plans, err)
 	}
 }

@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -100,24 +101,38 @@ func TestRuntimeTaskPlanReportsMissingReviewerAndRetries(t *testing.T) {
 		t.Fatal("a task started without a reviewer")
 	}
 	items, err := s.rawFeed(ctx, side.SessionID, time.Time{})
-	if err != nil || len(items) != 1 || items[0].Kind != feedPlan {
-		t.Fatalf("expected one plan failure card: %+v, %v", items, err)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("missing reviewer refusal should not leave a plan failure card in the feed: %+v, %v", items, err)
 	}
-	failed := dispatchedCardPlan(t, items[0])
-	wantReason := i18n.T(s.lang(ctx), "assistant-conversations.supervision_reviewer_required")
-	if failed.State != planStarted || failed.Start != nil || len(failed.Tasks) != 1 ||
-		failed.Tasks[0].TodoID != "" || failed.Tasks[0].Error != wantReason {
-		t.Fatalf("missing reviewer did not settle the automatic attempt: %+v", failed)
+	if pending := listedTaskPlans(t, request(s, http.MethodGet, "/api/v1/task-plans?conversation="+side.SessionID, "")); len(pending) != 0 {
+		t.Fatalf("missing reviewer refusal should not leave an open plan waiting for Start: %+v", pending)
 	}
 	main.SourceKind, main.Agent = "", "claude"
 	f.setSessions("server", main, side)
 	started, err := s.toolTaskPlan(ctx, side.SessionID, json.RawMessage(runtimePlan))
-	if err != nil || planID(t, started) != failed.ID {
+	if err != nil || planID(t, started) == "" {
 		t.Fatalf("retry with compatible reviewer = %q, %v", started, err)
 	}
 	waitFor(t, "the retried plan's worker", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	if task := onlyTodo(s); task.Supervision == nil || task.Supervision.Supervisor != main.SessionID {
 		t.Fatalf("retried plan supervisor = %+v", task.Supervision)
+	}
+	afterItems, err := s.rawFeed(ctx, side.SessionID, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planCards := 0
+	for _, item := range afterItems {
+		if item.Kind == feedPlan {
+			planCards++
+			p := dispatchedCardPlan(t, item)
+			if p.State != planStarted || len(p.Tasks) != 1 || p.Tasks[0].Error != "" || p.Tasks[0].TodoID == "" {
+				t.Fatalf("retried plan card should show only the admitted handoff: %+v", p)
+			}
+		}
+	}
+	if planCards != 1 {
+		t.Fatalf("feed has %d plan cards after retry, want 1", planCards)
 	}
 }
 

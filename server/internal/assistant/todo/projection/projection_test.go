@@ -127,6 +127,66 @@ func TestSupersededFromTheWholeList(t *testing.T) {
 	}
 }
 
+func TestSupersededCoversActiveReplacementWithoutMaskingPlanSiblings(t *testing.T) {
+	t.Run("active replacement by title, PR, or issue supersedes failed start immediately", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			failed      Facts
+			replacement Facts
+		}{
+			{
+				name:        "same normalized title",
+				failed:      Facts{ID: "todo_f_title", Title: "Fix login crash", CreatedAt: hours(-3), UpdatedAt: hours(-2), DoneAt: at(hours(-2)), StartError: "Desk Mac is offline", Origin: "conv_main"},
+				replacement: Facts{ID: "todo_r_title", Title: "fix login crash!", CreatedAt: hours(-1), UpdatedAt: hours(-1), Origin: "conv_main"},
+			},
+			{
+				name:        "same PR URL",
+				failed:      Facts{ID: "todo_f_pr", Title: "First attempt", PRURL: "https://github.com/example/repo/pull/42#discussion", CreatedAt: hours(-3), UpdatedAt: hours(-2), DoneAt: at(hours(-2)), StartError: "Desk Mac is offline", Origin: "conv_main"},
+				replacement: Facts{ID: "todo_r_pr", Title: "Retry on another computer", PRURL: "https://github.com/example/repo/pull/42/", CreatedAt: hours(-1), UpdatedAt: hours(-1), Origin: "conv_main"},
+			},
+			{
+				name:        "same issue number",
+				failed:      Facts{ID: "todo_f_issue", Title: "Fix #1234 timeout", CreatedAt: hours(-3), UpdatedAt: hours(-2), DoneAt: at(hours(-2)), StartError: "Desk Mac is offline", Origin: "conv_main"},
+				replacement: Facts{ID: "todo_r_issue", Title: "Retry #1234", CreatedAt: hours(-1), UpdatedAt: hours(-1), Origin: "conv_main"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				list := []Facts{tc.failed, tc.replacement}
+				sup := Superseded(list)
+				if !sup[tc.failed.ID] {
+					t.Fatalf("expected failed start %s to be superseded by active replacement %s, got %v", tc.failed.ID, tc.replacement.ID, sup)
+				}
+				views := Views(list, testNow)
+				if views[0].Phase != assistantwire.TodoPhaseDone || views[0].Line == nil || views[0].Line.Key != string(assistantwire.TodoLineKeySuperseded) || len(views[0].Asks) != 0 {
+					t.Fatalf("superseded failed start view = %+v", views[0])
+				}
+				if c := Counts(list, views); c.NeedsYou != 0 {
+					t.Fatalf("counts = %+v, want NeedsYou=0", c)
+				}
+			})
+		}
+	})
+
+	t.Run("running sibling in same multi-task plan does not supersede failed sibling", func(t *testing.T) {
+		failed := Facts{ID: "todo_f_sib", Title: "Fix backend API", PlanID: "plan_multi", CreatedAt: hours(-2), UpdatedAt: hours(-2), DoneAt: at(hours(-2)), StartError: "Desk Mac is offline", Origin: "conv_main"}
+		sibling := Facts{ID: "todo_r_sib", Title: "Update web docs", PlanID: "plan_multi", CreatedAt: hours(-2), UpdatedAt: hours(-1), Origin: "conv_main"}
+		if sup := Superseded([]Facts{failed, sibling}); sup[failed.ID] {
+			t.Fatalf("unrelated running sibling in same plan must not supersede failed task: %v", sup)
+		}
+	})
+
+	t.Run("cancelled, open concern, or second failed start never supersedes failed start", func(t *testing.T) {
+		failed := Facts{ID: "todo_f", Title: "Deploy the panel", PlanID: "plan_x", CreatedAt: hours(-3), UpdatedAt: hours(-2), DoneAt: at(hours(-2)), StartError: "offline", Origin: "conv_main"}
+		cancelled := Facts{ID: "todo_c", Title: "Deploy the panel", PlanID: "plan_x", CreatedAt: hours(-2), UpdatedAt: hours(-1), DoneAt: at(hours(-1)), DoneBy: doneByCancelled, Origin: "conv_main"}
+		legacyCancelled := Facts{ID: "todo_lc", Title: "Deploy the panel", PlanID: "plan_x", CreatedAt: hours(-2), UpdatedAt: hours(-1), DoneAt: at(hours(-1)), DoneBy: doneByReview, Supervision: &Supervision{State: reviewCancelled}, Origin: "conv_main"}
+		openConcern := Facts{ID: "todo_concern", Title: "Deploy the panel", Kind: kindConcern, CreatedAt: hours(-2), UpdatedAt: hours(-1), Origin: "conv_main"}
+		failed2 := Facts{ID: "todo_f2", Title: "Deploy the panel", PlanID: "plan_x", CreatedAt: hours(-2), UpdatedAt: hours(-1), DoneAt: at(hours(-1)), StartError: "no launcher", Origin: "conv_main"}
+		if sup := Superseded([]Facts{failed, cancelled, legacyCancelled, openConcern, failed2}); len(sup) != 0 {
+			t.Fatalf("expected no supersession, got %v", sup)
+		}
+	})
+}
+
 // A step that only waits or is To do does not lift a parent that needs the owner; the more urgent of the two wins.
 func TestStepRollsUpOnlyWhenMoreUrgent(t *testing.T) {
 	parent, step := askingStep(nil)

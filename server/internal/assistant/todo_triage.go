@@ -553,10 +553,10 @@ var (
 	triageTitleDrop = lazyre.New(`[\s\p{Z}\p{P}\p{S}]+`)
 )
 
-// triageRelatedKeys are the keys that make two to-dos the same piece of work (the web's relatedKeys): the same PR, the
-// same issue number in the title, the same title without case, spaces and punctuation (six characters or more), the
-// same plan.
-func triageRelatedKeys(t Todo) []string {
+// triageWorkRelatedKeys are the work-identity keys shared across retries of the same task (PR, issue number, or
+// normalized title), omitting plan_id so a running sibling in a multi-task plan does not mask another sibling's launch
+// failure.
+func triageWorkRelatedKeys(t Todo) []string {
 	var keys []string
 	pr := strings.ToLower(strings.TrimRight(triagePRTail.ReplaceAllString(strings.TrimSpace(t.PRURL), ""), "/"))
 	if pr != "" {
@@ -568,6 +568,14 @@ func triageRelatedKeys(t Todo) []string {
 	if title := triageTitleDrop.ReplaceAllString(strings.ToLower(t.Title), ""); utf8.RuneCountInString(title) >= 6 {
 		keys = append(keys, "title:"+title)
 	}
+	return keys
+}
+
+// triageRelatedKeys are the keys that make two to-dos the same piece of work (the web's relatedKeys): the same PR, the
+// same issue number in the title, the same title without case, spaces and punctuation (six characters or more), the
+// same plan.
+func triageRelatedKeys(t Todo) []string {
+	keys := triageWorkRelatedKeys(t)
 	if t.PlanID != "" {
 		keys = append(keys, "plan:"+t.PlanID)
 	}
@@ -627,9 +635,9 @@ func triageRelatedRoots(list []listedTodo) func(string) string {
 	return find
 }
 
-// triageSupersededFailedStarts are the failed starts (rule 1) whose row has a to-do that really finished: closed
-// without a start error (the web's supersededFailedStarts, #3713). The work got done another way; such a failed start
-// goes to Just finished / Done and is not counted open.
+// triageSupersededFailedStarts are the failed starts (rule 1) whose work is already covered by a related non-cancelled,
+// non-failed-start to-do: either one that finished (same closed row, #3713) or one actively open for the same work
+// (matched on work-identity keys so a running sibling in a multi-task plan does not mask another sibling's failure).
 func triageSupersededFailedStarts(list []listedTodo) map[string]bool {
 	find := triageRelatedRoots(list)
 	finished := map[string]bool{}
@@ -638,9 +646,42 @@ func triageSupersededFailedStarts(list []listedTodo) map[string]bool {
 			finished[find(t.ID)] = true
 		}
 	}
+	workParent := make(map[string]string, len(list))
+	for _, t := range list {
+		workParent[t.ID] = t.ID
+	}
+	var workFind func(string) string
+	workFind = func(id string) string {
+		r := id
+		for workParent[r] != r {
+			r = workParent[r]
+		}
+		workParent[id] = r
+		return r
+	}
+	workOwner := map[string]string{}
+	for _, t := range list {
+		if t.Cancelled() || (t.DoneAt == nil && t.Kind == db.KindConcern) {
+			continue
+		}
+		for _, k := range triageWorkRelatedKeys(t.Todo) {
+			if other, ok := workOwner[k]; ok {
+				workParent[workFind(t.ID)] = workFind(other)
+			} else {
+				workOwner[k] = t.ID
+			}
+		}
+	}
+	workCovered := map[string]bool{}
+	for _, t := range list {
+		if t.Cancelled() || t.StartError != "" || (t.DoneAt == nil && t.Kind == db.KindConcern) {
+			continue
+		}
+		workCovered[workFind(t.ID)] = true
+	}
 	out := map[string]bool{}
 	for _, t := range list {
-		if t.StartError != "" && finished[find(t.ID)] {
+		if t.StartError != "" && !t.Cancelled() && (finished[find(t.ID)] || workCovered[workFind(t.ID)]) {
 			out[t.ID] = true
 		}
 	}

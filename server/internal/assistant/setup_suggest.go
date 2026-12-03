@@ -264,7 +264,7 @@ func setupCount(ev setupEvidence, since, now time.Time) map[string]setupNumber {
 	// A kind the owner dismissed a plan of is not one they always start.
 	dismissed := map[string]bool{}
 	for _, p := range ev.plans {
-		if p.State != planDismissed {
+		if p.State != planDismissed || planAutomaticStartFailed(p) {
 			continue
 		}
 		for _, t := range p.Tasks {

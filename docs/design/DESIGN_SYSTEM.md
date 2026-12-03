@@ -3031,11 +3031,12 @@ would push it off a narrow row. iOS follows; Android after it, as #17115 does.
 
 The task cards follow `docs/design/task-cards.md`, which holds the state tables and the reasons.
 
-An automatically approved plan enters the conversation as a hand-off. When it cannot start before a task is created,
-the hand-off shows the reason in plain words. An admitted retry of the same failed task updates that card in place.
-Start, Edit, Dismiss and the trust checkbox belong to plans waiting for the owner. A stale Start on an admitted or
-failed automatic plan returns its current hand-off. An open web plan labels the ultracode control as default, on or off, and
-known Codex launches omit this Claude Code control.
+An automatically approved plan enters the conversation as a hand-off once admission succeeds. If synchronous admission
+refuses it before any task or Agent is created, the unsent draft is retired quietly and the tool returns the refusal to
+the assistant without adding a failed hand-off card to the chat. Start, Edit, Dismiss and the trust checkbox belong to
+plans waiting for the owner. A stale Start on an admitted or legacy failed automatic plan returns its current hand-off.
+An open web plan labels the ultracode control as default, on or off, and known Codex launches omit this Claude Code
+control.
 
 - **One card per task, when it is handed out** (#8237, replacing #5569's conclusion cards): the hand-off card is a task's only card in the chat, and it updates in place: its state word follows the task, and a start that failed or a turn the model service cut off reads as such on it, in the danger color, with why in plain words (a raw error stays in the task's details; one naming no known cause reads "Didn't start. Open it for details."). Receipts (done, stopped, failed to start, interrupted), reviews and reports are not drawn, old ones in the history neither, and nothing in the chat says where progress went. The task's row says it: In Progress and Needs You below. iOS, the web and Android since #8237 (Android: #8312). A failed start's and an interrupted task's Needs you row keeps `--danger-wash` with `--ink` words, as the conclusion cards had (contrast in D10 of `docs/design/task-cards.md`).
 - **Waiting for a computer** (#18034): when an approved task waits for automatic placement, the hand-off card and In Progress row show the hub's latest placement reason in the existing secondary line. A capacity or connection wait keeps its usual place in In Progress. Starting and failure take over once the wait ends. The Assistant snapshot and `todo_get` use the same reason.

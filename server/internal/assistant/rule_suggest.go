@@ -223,7 +223,7 @@ func rulePlanRuns(plans []*TaskPlan) (runs map[string]int, task map[string]PlanT
 			}
 			seen[k] = true
 			switch {
-			case p.State == planDismissed:
+			case p.State == planDismissed && !planAutomaticStartFailed(p):
 				runs[k] = 0
 			case p.State == planStarted && t.OwnerStarted:
 				runs[k]++

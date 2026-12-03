@@ -619,6 +619,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if scope != nil { // no card: a leader's workers start at once, as part of the task the user let start
 		started, err := s.startPlan(ctx, p.ID, nil, false)
 		if err != nil {
+			s.retireRefusedAutomaticPlan(ctx, p)
 			return "", err
 		}
 		var b strings.Builder
@@ -702,13 +703,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if err == nil {
 			showPlan(ctx, started)
 		} else {
-			// The tool's cancellation must not prevent publishing the durable outcome.
-			recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
-			s.recordAutomaticStartFailure(recordCtx, p, nil, err)
-			if current, loadErr := s.loadPlan(recordCtx, p.ID); loadErr == nil && current.State == planStarted {
-				showPlan(recordCtx, current)
-			}
-			cancel()
+			// Pre-admission refusal created neither a to-do nor an Agent: retire the unsent draft quietly so it
+			// neither stays open asking for Start nor fabricates a failed hand-off card in the conversation feed.
+			s.retireRefusedAutomaticPlan(ctx, p)
 		}
 	}
 	if err != nil {

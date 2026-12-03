@@ -72,7 +72,6 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		return nil, errPlanNotOpen
 	}
 	var retryVersion *time.Time
-	admitted := false
 	if automatic != nil && automatic.replacement != nil {
 		release := automatic.replacement
 		if !p.UpdatedAt.Equal(release.UpdatedAt) {
@@ -83,14 +82,6 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			version := p.UpdatedAt
 			retryVersion = &version
 		}
-		// Take a copy before admission resolves workspaces and fills the task's launch fields.
-		attempt := *p
-		attempt.Tasks = slices.Clone(p.Tasks)
-		defer func() {
-			if err != nil && !admitted {
-				s.recordAutomaticStartFailure(ctx, &attempt, retryVersion, err)
-			}
-		}()
 	}
 	supervisors := make([]string, len(p.Tasks))
 	for i := range p.Tasks {
@@ -101,7 +92,6 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 	if settled, settledPlan, ovErr := s.resolvePlanStartOverlaps(ctx, p, from, retryVersion, opts); ovErr != nil {
 		return nil, ovErr
 	} else if settled {
-		admitted = true
 		return settledPlan, nil
 	}
 	rewriteSkippedIntraPlanDeps(p.Tasks)
@@ -286,7 +276,6 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		return nil, errPlanNotOpen
 	}
 	s.clearPlanOverlapCache(p.ID)
-	admitted = true
 	planOwners := map[string]Todo{}
 	planQueuedKeys := map[string]bool{}
 	pendingPlacementBatchSize := 0
@@ -560,47 +549,27 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 	return p, nil
 }
 
-// recordAutomaticStartFailure settles an attempt before it creates any to-do. Keep the result on the plan so clients
-// can show the normal failed handoff and reconnecting clients see the same outcome.
-func (s *Service) recordAutomaticStartFailure(ctx context.Context, plan *TaskPlan, previous *time.Time, cause error) {
-	if errors.Is(cause, errPlanNotOpen) {
+// retireRefusedAutomaticPlan closes an unsent automatic draft plan that was refused before admission created any
+// to-do or Agent. It transitions only from planOpen via CAS so an already-admitted plan stays untouched, writes no
+// error or feed item, and marks automaticStartFailed so rule and setup suggestions never count it as an owner dismiss.
+func (s *Service) retireRefusedAutomaticPlan(ctx context.Context, plan *TaskPlan) {
+	if plan == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+	retireCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
-	from := plan.State
-	plan.State = planStarted
-	reason := automaticStartFailureText(s.lang(ctx), cause)
-	for i := range plan.Tasks {
-		plan.Tasks[i].Error = reason
-		plan.Tasks[i].automaticStartFailed = true
+	retired := clonePlan(plan)
+	retired.State = planDismissed
+	for i := range retired.Tasks {
+		retired.Tasks[i].automaticStartFailed = true
 	}
-	if moved, err := s.movePlanVersion(ctx, plan, from, previous); err != nil {
-		s.logf("plan %s: record automatic start failure: %v", plan.ID, err)
-	} else if moved {
-		s.publishTaskPlan(ctx, plan)
+	if _, err := s.movePlan(retireCtx, retired, planOpen); err != nil {
+		s.logf("plan %s: retire refused automatic plan: %v", plan.ID, err)
 	}
 }
 
-func automaticStartFailureText(lang i18n.Lang, err error) string {
-	var invalid planInvalid
-	if errors.As(err, &invalid) {
-		err = invalid.error
-	}
-	var overlap dispatchOverlap
-	var message *i18n.Message
-	switch {
-	case errors.As(err, &overlap):
-		return i18n.T(lang, "assistant-tasks.automatic_start_overlap")
-	case errors.Is(err, context.DeadlineExceeded):
-		return i18n.T(lang, "assistant-tasks.automatic_start_timeout")
-	case errors.As(err, &message) && len(message.Args) == 0:
-		return message.Text(lang)
-	case invalid.error != nil:
-		return i18n.T(lang, "assistant-tasks.automatic_start_invalid")
-	default:
-		return i18n.T(lang, "assistant-tasks.automatic_start_unavailable")
-	}
+func planAutomaticStartFailed(p *TaskPlan) bool {
+	return p != nil && slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.automaticStartFailed })
 }
 
 // applyTodosV2DispatchDefaults stores direction at approval and applies the Labs audience default.
@@ -2452,7 +2421,7 @@ func withoutWithdrawn(plans []*TaskPlan, events []db.WorkEvent) []*TaskPlan {
 	}
 	out := make([]*TaskPlan, 0, len(plans))
 	for _, p := range plans {
-		if !withdrawn[p.ID] && p.Resolution != planResolutionCovered {
+		if !withdrawn[p.ID] && p.Resolution != planResolutionCovered && !planAutomaticStartFailed(p) {
 			out = append(out, p)
 		}
 	}

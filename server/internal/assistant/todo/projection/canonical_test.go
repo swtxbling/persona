@@ -277,3 +277,35 @@ func TestCanonicalParentRollsUpWorkingAndWaitingSteps(t *testing.T) {
 		}
 	})
 }
+
+func TestCanonicalStartFailedSupersededByActiveReplacement(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	failedAt := now.Add(-10 * time.Minute)
+	failed := Facts{
+		ID: "todo_failed", Title: "Fix login crash", Origin: "conv_main",
+		CreatedAt: failedAt, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "Desk Mac is offline",
+		TodosV2:   true,
+		Canonical: &assistantwire.TodoDisplayState{Section: "needs_you", Lifecycle: "open", ExecutionState: "start_failed"},
+	}
+	running := Facts{
+		ID: "todo_running", Title: "Fix login crash", Origin: "conv_main",
+		CreatedAt: now.Add(-5 * time.Minute), UpdatedAt: now.Add(-time.Minute),
+		TodosV2:   true,
+		Canonical: &assistantwire.TodoDisplayState{Section: "working", Lifecycle: "open", ExecutionState: "running"},
+		Agents:    []Agent{{MachineID: "box", SessionID: "run-1"}},
+		Sessions:  []proto.Session{{MachineID: "box", SessionID: "run-1", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: now}},
+	}
+	facts := []Facts{failed, running}
+	views, sections := make([]assistantwire.TodoSummary, len(facts)), make([]string, len(facts))
+	VisitRows(facts, now, func(i int, v assistantwire.TodoSummary, _ *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
+		views[i], sections[i] = v, section
+	})
+	if sections[0] != "done" || views[0].Phase != assistantwire.TodoPhaseDone ||
+		views[0].Section != assistantwire.TodoListSectionDone || views[0].Reason != assistantwire.TodoReasonSuperseded ||
+		views[0].Line == nil || views[0].Line.Key != string(assistantwire.TodoLineKeySuperseded) || len(views[0].Asks) != 0 {
+		t.Fatalf("superseded canonical start_failed = %s/%+v, want done/superseded with no asks", sections[0], views[0])
+	}
+	if c := Counts(facts, views); c.NeedsYou != 0 || c.Open != 1 || c.InProgress != 1 {
+		t.Fatalf("counts = %+v, want NeedsYou=0 Open=1 InProgress=1", c)
+	}
+}

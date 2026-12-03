@@ -1227,6 +1227,16 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			params["prompt"] = withAttachments(params["prompt"].(string), handed)
 			note += handed.said()
 		}
+		// Last look on the machine it will really start on (a health detour may have changed am): re-check and hold
+		// its admission slot before creating a tracked to-do or feed card, and across the session.start call.
+		final, _ := params["launcher"].(string)
+		release, err := s.admitAgentStartInPool(sctx, am.ID, s.startLauncher(ctx, final), a.Pool)
+		if err != nil {
+			decision.markFailed(am.ID, err.Error())
+			s.savePlacement(ctx, decision)
+			return "", fmt.Errorf("%w; no agent was started", err)
+		}
+		defer release()
 		// Remember the sessions already there, so an unanswered start can adopt only the session it created:
 		// UpdatedAt is last sign of life, so a cwd match alone could be another agent already busy there. The
 		// list failing is non-fatal: it just means an unknown result cannot be turned into an adoption. It gets
@@ -1242,6 +1252,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		startRun, err := s.queueTodoRun(sctx, task.ID, false, nil)
 		if err != nil {
+			if ferr := s.failAgentStartTodo(ctx, task.ID, clip(oneLine(err.Error()), 200), nil); ferr != nil {
+				s.logf("task %s: pre-start queue failure: %v", task.ID, ferr)
+			}
 			return "", fmt.Errorf("the task could not be queued; no agent was started: %w", err)
 		}
 		decision.TaskID = task.ID
@@ -1275,17 +1288,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			expectID = newStartSessionID()
 			params["session_id"] = expectID
 		}
-		// Last look on the machine it will really start on (a health detour may have changed am): re-check and hold
-		// its admission slot across the session.start call.
-		final, _ := params["launcher"].(string)
-		release, err := s.admitAgentStartInPool(sctx, am.ID, s.startLauncher(ctx, final), a.Pool)
-		if err != nil {
-			decision.markFailed(am.ID, err.Error())
-			s.savePlacement(ctx, decision)
-			failBeforeStart(err.Error())
-			return "", fmt.Errorf("%w; no agent was started", err)
-		}
-		defer release()
 		clearStandardSpeed(params)
 		s.setPlanThen(ctx, am.ID, params)
 		var values *handoffValues

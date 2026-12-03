@@ -56,6 +56,8 @@ const (
 	defaultMainAutoCompactDelayedWindow   = 2 * time.Minute
 	defaultMainAutoCompactCallTimeout     = time.Minute
 	defaultMainAutoCompactProbeTimeout    = 10 * time.Second
+	defaultMainAutoCompactTurnEndDelay    = 5 * time.Second
+	defaultMainAutoCompactRelayWait       = 10 * time.Second
 )
 
 type mainAutoCompactBook struct {
@@ -71,6 +73,8 @@ type mainAutoCompactBook struct {
 	inputQuiet      time.Duration
 	delayedWindow   time.Duration
 	callTimeout     time.Duration
+	turnEndDelay    time.Duration
+	relayWait       time.Duration
 }
 
 type mainCompactSeqOutput struct {
@@ -182,6 +186,20 @@ func (b *mainAutoCompactBook) callTimeoutPeriod() time.Duration {
 	return defaultMainAutoCompactCallTimeout
 }
 
+func (b *mainAutoCompactBook) turnEndDelayPeriod() time.Duration {
+	if b.turnEndDelay > 0 {
+		return b.turnEndDelay
+	}
+	return defaultMainAutoCompactTurnEndDelay
+}
+
+func (b *mainAutoCompactBook) relayWaitPeriod() time.Duration {
+	if b.relayWait > 0 {
+		return b.relayWait
+	}
+	return defaultMainAutoCompactRelayWait
+}
+
 func (b *mainAutoCompactBook) stateLocked(ref SessionRef) *mainAutoCompactState {
 	if b.bySession == nil {
 		b.bySession = map[SessionRef]*mainAutoCompactState{}
@@ -267,8 +285,10 @@ func (s *Service) mainAutoCompactSessions(ctx context.Context, machine string, l
 	b.mu.Lock()
 	now := b.clock()
 	st := b.stateLocked(ref)
+	wasInFlight := st.inFlight
 	prevTokens, prevRev, prevOutput := st.lastTokens, st.lastRev, st.lastOutputTokens
 	b.observeLocked(st, row, now)
+	compactionFinished := wasInFlight && !st.inFlight
 	if !st.lastTurnEndAt.IsZero() && now.Sub(st.lastTurnEndAt) > b.delayedWindowPeriod() {
 		st.pendingDelayedCheck = false
 	}
@@ -286,9 +306,62 @@ func (s *Service) mainAutoCompactSessions(ctx context.Context, machine string, l
 		st.delayedScheduled = true
 	}
 	b.mu.Unlock()
-	if scheduleDelayed {
-		s.afterSettle(context.WithoutCancel(ctx), s.mainAutoCompactDelayedSettled, machine, row.SessionID)
+	if compactionFinished {
+		s.schedulePendingSupervision()
 	}
+	if scheduleDelayed {
+		s.scheduleMainAutoCompact(context.WithoutCancel(ctx), s.mainAutoCompactDelayedSettled, machine, row.SessionID)
+	}
+}
+
+// scheduleMainAutoCompact schedules settled for machine's session sid. With assistant.main_auto_compact_turn_end
+// off (the default), it matches s.afterSettle exactly. When enabled, it caps the wait at turnEndDelayPeriod so an
+// over-threshold main conversation compacts shortly after turn end instead of waiting a full DoneDelayMS window.
+func (s *Service) scheduleMainAutoCompact(ctx context.Context, settled func(context.Context, string, string), machine, sid string) {
+	delay := s.settleDelay(ctx)
+	if s.mainAutoCompactTurnEnd(ctx) {
+		if short := s.mainAutoCompact.turnEndDelayPeriod(); short < delay {
+			delay = short
+		}
+	}
+	time.AfterFunc(delay, func() { settled(ctx, machine, sid) })
+}
+
+func (s *Service) mainAutoCompactInFlight(machine, sid string) bool {
+	if machine == "" || sid == "" {
+		return false
+	}
+	ref := SessionRef{MachineID: machine, SessionID: sid}
+	b := &s.mainAutoCompact
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.bySession[ref]
+	if st == nil || !st.inFlight {
+		return false
+	}
+	if !st.startedAt.IsZero() && b.clock().Sub(st.startedAt) >= b.pendingTimeoutPeriod() {
+		st.inFlight = false
+		st.startedAt = time.Time{}
+		return false
+	}
+	return true
+}
+
+// isMainAutoCompactPreemptibleRelay reports whether msg is an unattended wake (such as a supervision digest or
+// routine task notice) that may wait behind a pre-relay main-conversation compaction when
+// assistant.main_auto_compact_turn_end is enabled. Owner answers, standalone permission wakes, interject decision
+// replies, detached approval continuations, already-tried/in-doubt deliveries, and direct conversation_send/new
+// calls are never preempted.
+func isMainAutoCompactPreemptibleRelay(msg relayMsg, queued bool) bool {
+	if msg.Owner || msg.Withdrawn || msg.Interject || msg.Continuation ||
+		!msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() ||
+		msg.standalonePermission() || msg.Tool == askAnswerTool {
+		return false
+	}
+	if !queued && (msg.Tool == "conversation_send" || msg.Tool == "conversation_new") {
+		return false
+	}
+	return msg.Tool == superviseTool || msg.Tool == noticeTool || msg.source() != nil
 }
 
 func (s *Service) mainAutoCompactDelayedSettled(ctx context.Context, machine, sid string) {
@@ -493,16 +566,51 @@ func (b *mainAutoCompactBook) resetCompactionBaselineLocked(st *mainAutoCompactS
 	}
 }
 
+type mainAutoCompactOutcome int
+
+const (
+	mainAutoCompactNoop mainAutoCompactOutcome = iota
+	mainAutoCompactStarted
+	mainAutoCompactRunning
+	mainAutoCompactCompletedFast
+)
+
+// maybeCompactMainBeforeRelay checks whether an unattended wake to the main conversation should wait behind
+// automatic compaction when assistant.main_auto_compact_turn_end is enabled. It returns the fallback retry delay,
+// whether the caller should hold delivery while compaction runs, and whether compaction is tracked in-flight on
+// the manager (so a fast completion racing queue unlock can trigger an immediate re-drain).
+func (s *Service) maybeCompactMainBeforeRelay(ctx context.Context, machine, sid string, msg relayMsg, queued bool) (time.Duration, bool, bool) {
+	if machine == "" || sid == "" || !isMainAutoCompactPreemptibleRelay(msg, queued) {
+		return 0, false, false
+	}
+	cfg := s.settings(ctx)
+	if !mainAutoCompactTurnEndOf(cfg) || !idleAutoCompactOf(cfg) || !isMainSession(cfg, machine, sid) {
+		return 0, false, false
+	}
+	switch s.tryMainAutoCompact(ctx, machine, sid, true) {
+	case mainAutoCompactStarted:
+		return s.mainAutoCompact.relayWaitPeriod(), true, true
+	case mainAutoCompactRunning:
+		return s.mainAutoCompact.relayWaitPeriod(), true, s.mainAutoCompactInFlight(machine, sid)
+	default:
+		return 0, false, false
+	}
+}
+
 // mainAutoCompactTurnSettled evaluates whether the idle main conversation exceeds compaction thresholds and,
 // if so, silently invokes assistant.compact on its node.
 func (s *Service) mainAutoCompactTurnSettled(ctx context.Context, machine, sid string) {
+	s.tryMainAutoCompact(ctx, machine, sid, false)
+}
+
+func (s *Service) tryMainAutoCompact(ctx context.Context, machine, sid string, ignoreQueuedRelays bool) mainAutoCompactOutcome {
 	cfg := s.settings(ctx)
-	if !s.idleAutoCompact(ctx) || !isMainSession(cfg, machine, sid) {
-		return
+	if !idleAutoCompactOf(cfg) || !isMainSession(cfg, machine, sid) {
+		return mainAutoCompactNoop
 	}
 	sess, ok := s.readMainSession(ctx, machine, sid)
-	if !ok || !s.mainAutoCompactSessionIdle(machine, sess) {
-		return
+	if !ok {
+		return mainAutoCompactNoop
 	}
 
 	ref := SessionRef{MachineID: machine, SessionID: sid}
@@ -511,9 +619,27 @@ func (s *Service) mainAutoCompactTurnSettled(ctx context.Context, machine, sid s
 	now := b.clock()
 	st := b.stateLocked(ref)
 	b.observeLocked(st, sess, now)
+	if st.inFlight || (sess.Compaction != nil && sess.Compaction.State == proto.CompactionRunning) {
+		b.mu.Unlock()
+		return mainAutoCompactRunning
+	}
+	b.mu.Unlock()
+
+	if !s.mainAutoCompactSessionIdle(machine, sess, cfg, ignoreQueuedRelays) {
+		return mainAutoCompactNoop
+	}
+
+	b.mu.Lock()
+	now = b.clock()
+	st = b.stateLocked(ref)
+	b.observeLocked(st, sess, now)
+	if st.inFlight {
+		b.mu.Unlock()
+		return mainAutoCompactRunning
+	}
 	if !b.canAttemptLocked(st, sess, now) {
 		b.mu.Unlock()
-		return
+		return mainAutoCompactNoop
 	}
 
 	reason, needProbe, tokensStale := evaluateMainCompactLoad(cfg, st, sess)
@@ -616,14 +742,24 @@ func (s *Service) mainAutoCompactTurnSettled(ctx context.Context, machine, sid s
 		b.mu.Unlock()
 	}
 	if reason == "" {
-		return
+		return mainAutoCompactNoop
 	}
 
 	// Re-read the session after any probe to ensure nothing started running in the meantime.
 	if needProbe {
 		sess, ok = s.readMainSession(ctx, machine, sid)
-		if !ok || !s.mainAutoCompactSessionIdle(machine, sess) {
-			return
+		if !ok {
+			return mainAutoCompactNoop
+		}
+		if sess.Compaction != nil && sess.Compaction.State == proto.CompactionRunning {
+			b.mu.Lock()
+			st = b.stateLocked(ref)
+			b.observeLocked(st, sess, b.clock())
+			b.mu.Unlock()
+			return mainAutoCompactRunning
+		}
+		if !s.mainAutoCompactSessionIdle(machine, sess, cfg, ignoreQueuedRelays) {
+			return mainAutoCompactNoop
 		}
 	}
 
@@ -631,9 +767,13 @@ func (s *Service) mainAutoCompactTurnSettled(ctx context.Context, machine, sid s
 	now = b.clock()
 	st = b.stateLocked(ref)
 	b.observeLocked(st, sess, now)
+	if st.inFlight {
+		b.mu.Unlock()
+		return mainAutoCompactRunning
+	}
 	if !b.canAttemptLocked(st, sess, now) {
 		b.mu.Unlock()
-		return
+		return mainAutoCompactNoop
 	}
 	st.inFlight = true
 	st.startedAt = now
@@ -657,9 +797,13 @@ func (s *Service) mainAutoCompactTurnSettled(ctx context.Context, machine, sid s
 		if until := doneAt.Add(b.cooldownPeriod()); until.After(st.cooldownUntil) {
 			st.cooldownUntil = until
 		}
+		stillRunning := st.inFlight
 		b.mu.Unlock()
 		s.logf("assistant main %s: automatic idle compaction started (%s)", short(sid), reason)
-		return
+		if !stillRunning {
+			return mainAutoCompactCompletedFast
+		}
+		return mainAutoCompactStarted
 	}
 	st.inFlight = false
 	st.startedAt = time.Time{}
@@ -677,6 +821,10 @@ func (s *Service) mainAutoCompactTurnSettled(ctx context.Context, machine, sid s
 	}
 	b.mu.Unlock()
 	s.logf("assistant main %s: automatic idle compaction skipped: %v", short(sid), err)
+	if code == "compacting" {
+		return mainAutoCompactRunning
+	}
+	return mainAutoCompactNoop
 }
 
 func (b *mainAutoCompactBook) canAttemptLocked(st *mainAutoCompactState, sess proto.Session, now time.Time) bool {
@@ -705,7 +853,7 @@ func (s *Service) readMainSession(ctx context.Context, machine, sid string) (pro
 	return s.session(ctx, machine, sid)
 }
 
-func (s *Service) mainAutoCompactSessionIdle(machine string, sess proto.Session) bool {
+func (s *Service) mainAutoCompactSessionIdle(machine string, sess proto.Session, cfg Settings, ignoreQueuedRelays bool) bool {
 	if !sess.Assistant || sess.PaneID != "" || sess.IsDeleted() || sess.Archived || sess.HiddenByDirectory() {
 		return false
 	}
@@ -725,7 +873,16 @@ func (s *Service) mainAutoCompactSessionIdle(machine string, sess proto.Session)
 	if sess.TurnErrorKind == proto.TurnErrorUsageLimit || sess.TurnErrorKind == proto.TurnErrorUnrecoverable || sess.TurnErrorResumes {
 		return false
 	}
-	if s.queuedFor(sess.SessionID) > 0 || s.meetingTurnNow(machine, sess.SessionID) || s.hasPendingMainInteraction(machine, sess.SessionID) {
+	if !ignoreQueuedRelays {
+		if mainAutoCompactTurnEndOf(cfg) {
+			if s.hasNonPreemptibleQueuedRelay(sess.SessionID) {
+				return false
+			}
+		} else if s.queuedFor(sess.SessionID) > 0 {
+			return false
+		}
+	}
+	if s.meetingTurnNow(machine, sess.SessionID) || s.hasPendingMainInteraction(machine, sess.SessionID) {
 		return false
 	}
 	return true
@@ -782,6 +939,14 @@ func mainAutoCompactTokensOf(v Settings) int {
 
 func (s *Service) mainAutoCompactTokens(ctx context.Context) int {
 	return mainAutoCompactTokensOf(s.settings(ctx))
+}
+
+func mainAutoCompactTurnEndOf(v Settings) bool {
+	return v.MainAutoCompactTurnEnd != nil && *v.MainAutoCompactTurnEnd
+}
+
+func (s *Service) mainAutoCompactTurnEnd(ctx context.Context) bool {
+	return mainAutoCompactTurnEndOf(s.settings(ctx))
 }
 
 // mainAutoCompactTokenThreshold returns the token count at which post-turn auto-compaction triggers for the main

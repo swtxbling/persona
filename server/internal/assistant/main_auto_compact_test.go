@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -1291,5 +1292,495 @@ func TestMainAutoCompactTokensSettingToolAndAPI(t *testing.T) {
 	}
 	if r := put(`{"main_auto_compact_tokens":0}`); r.Code != http.StatusOK || s.mainAutoCompactTokens(ctx) != 0 || s.settings(ctx).MainAutoCompactTokens != nil {
 		t.Fatalf("PUT 0 did not restore default: code=%d got=%d saved=%v", r.Code, s.mainAutoCompactTokens(ctx), s.settings(ctx).MainAutoCompactTokens)
+	}
+}
+
+func TestMainAutoCompactTurnEndDefaultOffPreservesExistingBehavior(t *testing.T) {
+	ctx := context.Background()
+	mainID := "agy-turnend-off-1111"
+	s, f, _, _ := newMainAutoCompactTestFixture(t, mainID)
+	f.hello.DoneDelayMS = 60_000
+	s.mainAutoCompact.turnEndDelay = 15 * time.Millisecond
+	s.mainAutoCompact.relayWait = 50 * time.Millisecond
+
+	var compacts atomic.Int32
+	var sends atomic.Int32
+	var sentItems []proto.Item
+	var itemsMu sync.Mutex
+	f.answerNode(DeviceAssistantCompact, func(_ string, _ json.RawMessage) (any, error) {
+		compacts.Add(1)
+		return map[string]any{"ok": true}, nil
+	})
+	f.answerNode(DeviceAssistantSend, func(_ string, raw json.RawMessage) (any, error) {
+		var p struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		itemsMu.Lock()
+		sentItems = append(sentItems, proto.Item{Seq: len(sentItems) + 1, Role: "user", Kind: proto.KindText, Text: p.Text})
+		itemsMu.Unlock()
+		sends.Add(1)
+		return map[string]any{"ok": true}, nil
+	})
+	f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+		itemsMu.Lock()
+		cp := append([]proto.Item(nil), sentItems...)
+		itemsMu.Unlock()
+		return map[string]any{"items": cp}, nil
+	})
+
+	row := proto.Session{
+		SessionID: mainID, Assistant: true, Agent: "agy", Launcher: "agy",
+		Status: proto.StatusDone, Rev: 10, ContextTokens: 350_000, ContextWindow: 1_048_576,
+	}
+	f.setSessions("server", row)
+
+	// With default off, TurnEnded uses the full 60s DoneDelayMS rather than turnEndDelay.
+	s.TurnEnded(ctx, SessionRef{MachineID: "server", SessionID: mainID})
+	time.Sleep(60 * time.Millisecond)
+	if compacts.Load() != 0 {
+		t.Fatalf("default-off compacted early during 60s DoneDelayMS: %d", compacts.Load())
+	}
+
+	// With default off, a queued supervision relay blocks post-turn compaction and drains directly without compacting.
+	s.queueRelay(mainID, relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, Text: "pending supervise", At: time.Now().UTC()})
+	s.mainAutoCompactTurnSettled(ctx, "server", mainID)
+	if compacts.Load() != 0 {
+		t.Fatalf("default-off compacted while supervision relay was queued: %d", compacts.Load())
+	}
+	s.SessionsChanged(ctx, DeviceSessions{MachineID: "server", Sessions: []proto.Session{row}})
+	waitFor(t, "queued supervision drained without compaction when switch off", func() bool { return sends.Load() == 1 })
+	if compacts.Load() != 0 {
+		t.Fatalf("default-off compacted ahead of queued supervision relay: %d", compacts.Load())
+	}
+
+	// Direct supervision relay also sends directly when switch is off.
+	direct := relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, Text: "direct supervise", At: time.Now().UTC()}
+	if err := s.tryDirectRelay(ctx, "server", mainID, &direct); err != nil {
+		t.Fatalf("default-off tryDirectRelay failed: %v", err)
+	}
+	if compacts.Load() != 0 || sends.Load() != 2 {
+		t.Fatalf("default-off direct relay: compacts=%d sends=%d, want 0 and 2", compacts.Load(), sends.Load())
+	}
+}
+
+func TestMainAutoCompactTurnEndShortSettleAndLowThreshold(t *testing.T) {
+	ctx := context.Background()
+	mainID := "agy-turnend-short-2222"
+	s, f, _, _ := newMainAutoCompactTestFixture(t, mainID)
+	f.hello.DoneDelayMS = 60_000
+	s.mainAutoCompact.turnEndDelay = 15 * time.Millisecond
+
+	var compacts atomic.Int32
+	f.answerNode(DeviceAssistantCompact, func(_ string, _ json.RawMessage) (any, error) {
+		compacts.Add(1)
+		return map[string]any{"ok": true}, nil
+	})
+
+	row := proto.Session{
+		SessionID: mainID, Assistant: true, Agent: "agy", Launcher: "agy",
+		Status: proto.StatusDone, Rev: 12, ContextTokens: 65_000, ContextWindow: 1_048_576,
+	}
+	f.setSessions("server", row)
+
+	// Low threshold (60K) with opt-in turn-end switch OFF while idle_auto_compact=false must not compact.
+	setSettings(t, s, func(v *Settings) {
+		v.MainAutoCompactTokens = ptr(60_000)
+		v.MainAutoCompactTurnEnd = ptr(true)
+		v.IdleAutoCompact = ptr(false)
+	})
+	s.TurnEnded(ctx, SessionRef{MachineID: "server", SessionID: mainID})
+	time.Sleep(60 * time.Millisecond)
+	if compacts.Load() != 0 {
+		t.Fatalf("compacted while idle_auto_compact=false: %d", compacts.Load())
+	}
+
+	// Re-enabling idle_auto_compact triggers promptly via turnEndDelay (not 60s DoneDelayMS).
+	setSettings(t, s, func(v *Settings) { v.IdleAutoCompact = nil })
+	s.TurnEnded(ctx, SessionRef{MachineID: "server", SessionID: mainID})
+	waitFor(t, "opt-in turn-end compaction triggered at low threshold", func() bool { return compacts.Load() == 1 })
+}
+
+func TestMainAutoCompactTurnEndPreemptsQueuedSupervisionAndDrainsAfterDone(t *testing.T) {
+	ctx := context.Background()
+	mainID := "agy-turnend-queue-3333"
+	s, f, _, _ := newMainAutoCompactTestFixture(t, mainID)
+	s.mainAutoCompact.relayWait = 5 * time.Second
+
+	setSettings(t, s, func(v *Settings) {
+		v.MainAutoCompactTokens = ptr(60_000)
+		v.MainAutoCompactTurnEnd = ptr(true)
+	})
+
+	var order []string
+	var sentItems []proto.Item
+	var mu sync.Mutex
+	f.answerNode(DeviceAssistantCompact, func(_ string, _ json.RawMessage) (any, error) {
+		mu.Lock()
+		order = append(order, "compact")
+		mu.Unlock()
+		return map[string]any{"ok": true}, nil
+	})
+	f.answerNode(DeviceAssistantSend, func(_ string, raw json.RawMessage) (any, error) {
+		var p struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		mu.Lock()
+		order = append(order, "send")
+		sentItems = append(sentItems, proto.Item{Seq: len(sentItems) + 1, Role: "user", Kind: proto.KindText, Text: p.Text})
+		mu.Unlock()
+		return map[string]any{"ok": true}, nil
+	})
+	f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+		mu.Lock()
+		cp := append([]proto.Item(nil), sentItems...)
+		mu.Unlock()
+		return map[string]any{"items": cp}, nil
+	})
+
+	overRow := proto.Session{
+		SessionID: mainID, Assistant: true, Agent: "agy", Launcher: "agy",
+		Status: proto.StatusDone, Rev: 20, ContextTokens: 70_000, ContextWindow: 1_048_576,
+	}
+	f.setSessions("server", overRow)
+	s.queueRelay(mainID, relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, Text: "supervise after compact", At: time.Now().UTC()})
+
+	// Turn ends with supervision queued: compaction runs first and supervision stays un-stuck at queue head.
+	s.SessionsChanged(ctx, DeviceSessions{MachineID: "server", Sessions: []proto.Session{overRow}})
+	waitFor(t, "pre-relay compaction started", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(order) == 1 && order[0] == "compact"
+	})
+	waitFor(t, "drain goroutine finished deferring", func() bool {
+		s.relays.mu.Lock()
+		defer s.relays.mu.Unlock()
+		return !s.relays.draining[mainID]
+	})
+	if got := s.queuedFor(mainID); got != 1 {
+		t.Fatalf("queued relays during compaction = %d, want 1", got)
+	}
+	s.relays.mu.Lock()
+	_, isStuck := s.relays.stuck[mainID]
+	_, hasFailed := s.relays.failedAt[mainID]
+	s.relays.mu.Unlock()
+	if isStuck || hasFailed {
+		t.Fatalf("compaction-deferred relay must not record stuck=%v or failedAt=%v", isStuck, hasFailed)
+	}
+
+	// While compaction reports running, another SessionsChanged neither sends nor re-compacts.
+	started := s.mainAutoCompact.clock()
+	runningRow := overRow
+	runningRow.Rev = 21
+	runningRow.Compaction = &proto.Compaction{State: proto.CompactionRunning, StartedAt: started}
+	f.setSessions("server", runningRow)
+	s.SessionsChanged(ctx, DeviceSessions{MachineID: "server", Sessions: []proto.Session{runningRow}})
+	time.Sleep(40 * time.Millisecond)
+	mu.Lock()
+	gotOrder := append([]string(nil), order...)
+	mu.Unlock()
+	if len(gotOrder) != 1 || gotOrder[0] != "compact" {
+		t.Fatalf("unexpected RPCs while compaction running: %v", gotOrder)
+	}
+
+	// Compaction finishes: SessionsChanged clears inFlight BEFORE drainRelays, so supervision drains immediately.
+	doneRow := overRow
+	doneRow.Rev = 22
+	doneRow.ContextTokens = 20_000
+	doneRow.Compaction = &proto.Compaction{State: proto.CompactionDone, StartedAt: started}
+	f.setSessions("server", doneRow)
+	s.SessionsChanged(ctx, DeviceSessions{MachineID: "server", Sessions: []proto.Session{doneRow}})
+	waitFor(t, "supervision drained immediately after CompactionDone", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(order) == 2 && order[0] == "compact" && order[1] == "send"
+	})
+	waitFor(t, "queue empty after supervision delivered", func() bool { return s.queuedFor(mainID) == 0 })
+}
+
+func TestMainAutoCompactTurnEndPreemptsDirectSupervisionAndSparesNonPreemptible(t *testing.T) {
+	ctx := context.Background()
+	mainID := "agy-turnend-direct-4444"
+	s, f, _, advance := newMainAutoCompactTestFixture(t, mainID)
+	setSettings(t, s, func(v *Settings) {
+		v.MainAutoCompactTokens = ptr(60_000)
+		v.MainAutoCompactTurnEnd = ptr(true)
+	})
+
+	var compacts atomic.Int32
+	var sends atomic.Int32
+	var sentItems []proto.Item
+	var itemsMu sync.Mutex
+	f.answerNode(DeviceAssistantCompact, func(_ string, _ json.RawMessage) (any, error) {
+		compacts.Add(1)
+		return map[string]any{"ok": true}, nil
+	})
+	f.answerNode(DeviceAssistantSend, func(_ string, raw json.RawMessage) (any, error) {
+		var p struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		itemsMu.Lock()
+		sentItems = append(sentItems, proto.Item{Seq: len(sentItems) + 1, Role: "user", Kind: proto.KindText, Text: p.Text})
+		itemsMu.Unlock()
+		sends.Add(1)
+		return map[string]any{"ok": true}, nil
+	})
+	f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+		itemsMu.Lock()
+		cp := append([]proto.Item(nil), sentItems...)
+		itemsMu.Unlock()
+		return map[string]any{"items": cp}, nil
+	})
+
+	overRow := proto.Session{
+		SessionID: mainID, Assistant: true, Agent: "agy", Launcher: "agy",
+		Status: proto.StatusDone, Rev: 30, ContextTokens: 75_000, ContextWindow: 1_048_576,
+	}
+	f.setSessions("server", overRow)
+
+	// Non-preemptible relays must deliver without triggering compaction:
+	// owner card answers, interject decision replies, continuations, and direct conversation_send.
+	for _, tc := range []struct {
+		name string
+		msg  relayMsg
+	}{
+		{"owner answer", relayMsg{From: "ask", Tool: askAnswerTool, Text: "yes", Owner: true, At: time.Now().UTC()}},
+		{"interject decision", relayMsg{From: superviseTool, Tool: superviseTool, Text: "decision", Interject: true, At: time.Now().UTC()}},
+		{"approval continuation", relayMsg{From: "approval", Tool: noticeTool, Text: "continue", Continuation: true, At: time.Now().UTC()}},
+		{"direct conversation_send", relayMsg{From: "conv2", Tool: "conversation_send", Text: "hello", At: time.Now().UTC()}},
+	} {
+		m := tc.msg
+		if err := s.tryDirectRelay(ctx, "server", mainID, &m); err != nil {
+			t.Fatalf("%s unexpectedly failed: %v", tc.name, err)
+		}
+		if compacts.Load() != 0 {
+			t.Fatalf("%s unexpectedly triggered compaction", tc.name)
+		}
+	}
+	if sends.Load() != 4 {
+		t.Fatalf("non-preemptible sends = %d, want 4", sends.Load())
+	}
+
+	// A queued non-preemptible relay (owner card answer) also blocks turn-end compaction.
+	s.queueRelay(mainID, relayMsg{From: "ask", Tool: askAnswerTool, Text: "owner waiting", Owner: true, At: time.Now().UTC()})
+	s.mainAutoCompactTurnSettled(ctx, "server", mainID)
+	if compacts.Load() != 0 {
+		t.Fatalf("compacted while non-preemptible owner answer was queued: %d", compacts.Load())
+	}
+	s.relays.mu.Lock()
+	delete(s.relays.st.Queue, mainID)
+	s.relays.mu.Unlock()
+
+	// Advance past the input-quiet window from the non-preemptible sends above.
+	advance(defaultMainAutoCompactInputQuiet + time.Second)
+
+	// Direct supervision relay triggers compaction first and returns CodeConversationCompacting.
+	sup := relayMsg{From: superviseTool, FromTitle: "Supervision", Tool: superviseTool, Text: "supervise wake", At: time.Now().UTC()}
+	err := s.tryDirectRelay(ctx, "server", mainID, &sup)
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != assistantwire.CodeConversationCompacting {
+		t.Fatalf("direct supervision err = %v, want rpc.Error(%q)", err, assistantwire.CodeConversationCompacting)
+	}
+	if compacts.Load() != 1 || sends.Load() != 4 {
+		t.Fatalf("after direct supervision preemption: compacts=%d sends=%d, want 1 and 4", compacts.Load(), sends.Load())
+	}
+}
+
+func TestMainAutoCompactTurnEndFailOpenAndFastCompletion(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("fail open on compact error", func(t *testing.T) {
+		mainID := "agy-turnend-failopen-5555"
+		s, f, _, _ := newMainAutoCompactTestFixture(t, mainID)
+		setSettings(t, s, func(v *Settings) {
+			v.MainAutoCompactTokens = ptr(60_000)
+			v.MainAutoCompactTurnEnd = ptr(true)
+		})
+		var compacts, sends atomic.Int32
+		f.answerNode(DeviceAssistantCompact, func(_ string, _ json.RawMessage) (any, error) {
+			compacts.Add(1)
+			return nil, &rpc.Error{Code: "unsupported", Message: "not supported"}
+		})
+		f.answerNode(DeviceAssistantSend, func(_ string, _ json.RawMessage) (any, error) {
+			sends.Add(1)
+			return map[string]any{"ok": true}, nil
+		})
+		row := proto.Session{
+			SessionID: mainID, Assistant: true, Agent: "agy", Launcher: "agy",
+			Status: proto.StatusDone, Rev: 40, ContextTokens: 80_000, ContextWindow: 1_048_576,
+		}
+		f.setSessions("server", row)
+		s.queueRelay(mainID, relayMsg{From: "todo_1", Tool: noticeTool, Text: "task done", At: time.Now().UTC()})
+		s.SessionsChanged(ctx, DeviceSessions{MachineID: "server", Sessions: []proto.Session{row}})
+		waitFor(t, "queued notice delivered after compact failed open", func() bool { return sends.Load() == 1 })
+		if compacts.Load() != 1 {
+			t.Fatalf("compacts = %d, want 1", compacts.Load())
+		}
+	})
+
+	t.Run("fast synchronous compaction delivers immediately without waiting relayWait", func(t *testing.T) {
+		mainID := "agy-turnend-fast-6666"
+		s, f, _, _ := newMainAutoCompactTestFixture(t, mainID)
+		s.mainAutoCompact.relayWait = time.Hour
+		setSettings(t, s, func(v *Settings) {
+			v.MainAutoCompactTokens = ptr(60_000)
+			v.MainAutoCompactTurnEnd = ptr(true)
+		})
+		var sends atomic.Int32
+		row := proto.Session{
+			SessionID: mainID, Assistant: true, Agent: "agy", Launcher: "agy",
+			Status: proto.StatusDone, Rev: 50, ContextTokens: 80_000, ContextWindow: 1_048_576,
+		}
+		f.answerNode(DeviceAssistantCompact, func(_ string, _ json.RawMessage) (any, error) {
+			// Node reports compaction completion before the RPC returns.
+			// Update mainAutoCompact state directly because fakeHub holds f.mu while invoking answerNode.
+			done := row
+			done.Rev = 51
+			done.ContextTokens = 18_000
+			done.Compaction = &proto.Compaction{State: proto.CompactionDone, StartedAt: s.mainAutoCompact.clock()}
+			ref := SessionRef{MachineID: "server", SessionID: mainID}
+			s.mainAutoCompact.mu.Lock()
+			s.mainAutoCompact.observeLocked(s.mainAutoCompact.stateLocked(ref), done, s.mainAutoCompact.clock())
+			s.mainAutoCompact.mu.Unlock()
+			return map[string]any{"ok": true}, nil
+		})
+		f.answerNode(DeviceAssistantSend, func(_ string, _ json.RawMessage) (any, error) {
+			sends.Add(1)
+			return map[string]any{"ok": true}, nil
+		})
+		f.setSessions("server", row)
+		s.queueRelay(mainID, relayMsg{From: "todo_2", Tool: noticeTool, Text: "fast follow-up", At: time.Now().UTC()})
+		s.SessionsChanged(ctx, DeviceSessions{MachineID: "server", Sessions: []proto.Session{row}})
+		waitFor(t, "notice delivered immediately after fast compaction", func() bool { return sends.Load() == 1 })
+	})
+}
+
+func TestMainAutoCompactTurnEndSettingToolAndAPI(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeHub().withMachine()
+	s := newTestService(t, f)
+	tool := func(args string) (string, bool) {
+		t.Helper()
+		r := s.Tool(ctx, ToolCall{MachineID: "server", SessionID: "c1", Name: "persona_settings", Arguments: json.RawMessage(args)})
+		return r.Content[0].Text, r.IsError
+	}
+	approve := func(wantCard string) {
+		t.Helper()
+		go func() {
+			q, ok := awaitCard(s)
+			if !ok {
+				t.Errorf("no approval card appeared for %q", wantCard)
+				return
+			}
+			if wantCard != "" && cardChange(q.Summary) != wantCard {
+				t.Errorf("approval card: %q want %q", q.Summary, wantCard)
+			}
+			allowed := true
+			answer, _ := json.Marshal(proto.Resolution{Allow: &allowed})
+			if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: q.ID, Answer: answer}); err != nil {
+				t.Errorf("approve: %v", err)
+			}
+		}()
+	}
+
+	if settingTitles["assistant.main_auto_compact_turn_end"] != "title_main_auto_compact_turn_end" {
+		t.Fatal("missing approval-card title for assistant.main_auto_compact_turn_end")
+	}
+	if isSensitiveSettingKey("assistant.main_auto_compact_turn_end") {
+		t.Fatal("assistant.main_auto_compact_turn_end must not be classified as sensitive")
+	}
+
+	// Default value is false.
+	if got, isErr := tool(`{"action":"get","key":"assistant.main_auto_compact_turn_end"}`); isErr || got != "false" {
+		t.Fatalf("default get: %q error=%v", got, isErr)
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant", nil))
+	var view map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || rec.Code != http.StatusOK || view["main_auto_compact_turn_end"] != false {
+		t.Fatalf("default API view: code=%d err=%v val=%v", rec.Code, err, view["main_auto_compact_turn_end"])
+	}
+
+	// Invalid values are rejected without creating approval cards.
+	for _, bad := range []string{`"true"`, "1", "0", "null", "[]"} {
+		if out, isErr := tool(fmt.Sprintf(`{"action":"set","key":"assistant.main_auto_compact_turn_end","value":%s}`, bad)); !isErr {
+			t.Fatalf("invalid value %s accepted: %q", bad, out)
+		}
+	}
+	if len(s.pendingQuestions()) != 0 {
+		t.Fatal("invalid values created approval cards")
+	}
+
+	// Setting false while already false is a no-op.
+	if out, isErr := tool(`{"action":"set","key":"assistant.main_auto_compact_turn_end","value":false}`); isErr || len(s.pendingQuestions()) != 0 {
+		t.Fatalf("setting false while already off should be a no-op: %q error=%v", out, isErr)
+	}
+
+	// Localized card rendering across en / zh-Hans / ja.
+	change, err := s.setMainAutoCompactTurnEnd(ctx, json.RawMessage(`true`))
+	if err != nil || change.apply == nil {
+		t.Fatalf("prepare set true: %+v %v", change, err)
+	}
+	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		want := i18n.T(l, "assistant-settings_tool.change_main_auto_compact_turn_end", i18n.Args{
+			"before": i18n.T(l, "assistant-settings_tool.off"),
+			"after":  i18n.T(l, "assistant-settings_tool.on"),
+		})
+		if got := change.card(l); got != want || strings.Contains(got, "{") {
+			t.Fatalf("%s card = %q, want %q", l, got, want)
+		}
+	}
+
+	// Approve enabling and then reversing via persona_settings.
+	approve(change.card(i18n.Default))
+	if out, isErr := tool(`{"action":"set","key":"assistant.main_auto_compact_turn_end","value":true}`); isErr {
+		t.Fatalf("approved set true failed: %q", out)
+	}
+	if got, _ := tool(`{"action":"get","key":"assistant.main_auto_compact_turn_end"}`); got != "true" {
+		t.Fatalf("after set true: get=%q", got)
+	}
+	if out, isErr := tool(`{"action":"set","key":"assistant.main_auto_compact_turn_end","value":true}`); isErr || len(s.pendingQuestions()) != 0 {
+		t.Fatalf("setting true again should be a no-op: %q error=%v", out, isErr)
+	}
+	wantOffCard := i18n.T(i18n.Default, "assistant-settings_tool.change_main_auto_compact_turn_end", i18n.Args{
+		"before": i18n.T(i18n.Default, "assistant-settings_tool.on"),
+		"after":  i18n.T(i18n.Default, "assistant-settings_tool.off"),
+	})
+	approve(wantOffCard)
+	if out, isErr := tool(`{"action":"set","key":"assistant.main_auto_compact_turn_end","value":false}`); isErr {
+		t.Fatalf("approved set false failed: %q", out)
+	}
+	if got, _ := tool(`{"action":"get","key":"assistant.main_auto_compact_turn_end"}`); got != "false" {
+		t.Fatalf("after set false: get=%q", got)
+	}
+
+	// HTTP PUT / GET validation, persistence, and partial PUT preservation.
+	put := func(body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRecorder()
+		s.ServeHTTP(r, httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(body)))
+		return r
+	}
+	for _, body := range []string{`{"main_auto_compact_turn_end":"true"}`, `{"main_auto_compact_turn_end":1}`} {
+		if r := put(body); r.Code != http.StatusBadRequest {
+			t.Fatalf("invalid PUT %s: %d %s", body, r.Code, r.Body.String())
+		}
+	}
+	if r := put(`{"main_auto_compact_turn_end":true}`); r.Code != http.StatusOK || !s.mainAutoCompactTurnEnd(ctx) {
+		t.Fatalf("valid PUT true: code=%d got=%v body=%s", r.Code, s.mainAutoCompactTurnEnd(ctx), r.Body.String())
+	}
+	if r := put(`{"notes":"unrelated setting"}`); r.Code != http.StatusOK || !s.mainAutoCompactTurnEnd(ctx) {
+		t.Fatalf("partial PUT reset main_auto_compact_turn_end: code=%d got=%v", r.Code, s.mainAutoCompactTurnEnd(ctx))
+	}
+	rec = httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant", nil))
+	view = nil
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || view["main_auto_compact_turn_end"] != true {
+		t.Fatalf("API view after PUT true: err=%v val=%v", err, view["main_auto_compact_turn_end"])
+	}
+	if r := put(`{"main_auto_compact_turn_end":false}`); r.Code != http.StatusOK || s.mainAutoCompactTurnEnd(ctx) {
+		t.Fatalf("PUT false did not disable: code=%d got=%v", r.Code, s.mainAutoCompactTurnEnd(ctx))
 	}
 }

@@ -670,21 +670,25 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		if ch := via[[2]string{machine, list[i].SessionID}]; len(ch) > 0 {
 			list[i].Channels = ch // where its messages came from (docs/extensions/channels.md "Source markers")
 		}
-		if list[i].Assistant {
-			list[i].Archived = shown[list[i].SessionID].Archived
-			list[i].Tags = rowTagsOf(shown[list[i].SessionID].Tags)
-			v := shown[list[i].SessionID]
+		v, hasShown := shown[list[i].SessionID]
+		if list[i].Assistant || (hasShown && (v.MachineID == "" || v.MachineID == machine || s.sameMachine(machine, v.MachineID))) {
 			list[i].Origin, list[i].OriginRef, list[i].OpenedBy = v.Origin, v.OriginRef, v.OpenedBy // origins.go
-			list[i].ModelPick = v.ModelPick                                                         // what its next messages run on (model_pick.go)
+		} else {
+			list[i].Origin, list[i].OriginRef, list[i].OpenedBy = "", "", ""
+		}
+		if list[i].Assistant {
+			list[i].Archived = v.Archived
+			list[i].Tags = rowTagsOf(v.Tags)
+			list[i].ModelPick = v.ModelPick // what its next messages run on (model_pick.go)
 			reconcileFoldedEffort(&list[i])
 			// Messages from other conversations wait in the assistant while it runs: shown like typed-ahead input, after
 			// the user's own (the node's), and counted so the apps leave them alone: the assistant delivers them when the
 			// turn ends, and the queue's actions are claude's (#4342).
-			if q := shown[list[i].SessionID].Queued; len(q) > 0 {
+			if q := v.Queued; len(q) > 0 {
 				list[i].Queued = append(slices.Clip(list[i].Queued), q...) // the node's slice is shared: never write into it
 				list[i].QueuedRelayed = uint16(min(len(q), math.MaxUint16))
 			}
-			if u := shown[list[i].SessionID].Undelivered; len(u) > 0 {
+			if u := v.Undelivered; len(u) > 0 {
 				kept := slices.Clone(u) // the owner's messages that could not go in (undelivered.go, #10194)
 				list[i].Undelivered = &kept
 			}
@@ -731,6 +735,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		decorateSuggestion(&list[i], suggested)
 	}
 	s.decorateSubagents(context.Background(), machine, list)
+	s.backfillSpawnFromParents(machine, list)
 	s.decorateTodos(machine, list)
 	s.applySupervisedQuietUnread(machine, list)
 	s.applyQuietRunUnread(list) // a scheduled run with nothing to report (schedule_quiet.go)
@@ -743,6 +748,45 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		s.foldSubset(machine, list) // a complete list is folded once its archive is applied (archivedInventory)
 	}
 	return s.deletionRows(context.Background(), machine, list, false)
+}
+
+// parseSpawnFromParent extracts the parent machine and session IDs from a
+// node-reported SpawnFrom marker ("<todo>@<parent-machine>/<parent-session>").
+func parseSpawnFromParent(raw string) (parentMachine, parentSession string, ok bool) {
+	todoID, parent, ok := strings.Cut(raw, "@")
+	if !ok || todoID == "" || parent == "" {
+		return "", "", false
+	}
+	parentMachine, parentSession, ok = strings.Cut(parent, "/")
+	if !ok || parentMachine == "" || parentSession == "" {
+		return "", "", false
+	}
+	return parentMachine, parentSession, true
+}
+
+// backfillSpawnFromParents populates parent_session_id (and parent_machine_id
+// when the parent lives on another computer) from each row's SpawnFrom marker
+// before SpawnFrom is stripped for client delivery. Existing parent pointers
+// are never overwritten.
+func (s *Service) backfillSpawnFromParents(machine string, list []proto.Session) {
+	for i := range list {
+		row := &list[i]
+		if row.SpawnFrom == "" || row.ParentSessionID != "" {
+			continue
+		}
+		parentMachine, parentSession, ok := parseSpawnFromParent(row.SpawnFrom)
+		if !ok {
+			continue
+		}
+		same := parentMachine == machine || s.sameMachine(parentMachine, machine)
+		if same && parentSession == row.SessionID {
+			continue
+		}
+		row.ParentSessionID = parentSession
+		if !same && row.ParentMachineID() == "" {
+			row.SetParentMachineID(s.canonical(parentMachine))
+		}
+	}
 }
 
 // reconcileFoldedEffort aligns row.Effort with the active folded suffix effort when the session is already running a

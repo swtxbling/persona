@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"time"
 
@@ -39,7 +40,14 @@ type assistantInput struct {
 	// supervision: the message came from the manager as a supervision message (its structured message source, not its
 	// words), so the manager can take it back while it has not started (assistantCancelSupervision).
 	supervision bool
+	// urgent: the message arrived through the urgent A2A priority channel and jumps ahead of normal queued entries
+	// while keeping FIFO order among urgent messages.
+	urgent bool
 }
+
+// errUrgentQueueUnsupported reports that the live Claude Code process refused queue reordering before any message
+// was mutated, so the caller can fall back to busy without terminating the process.
+var errUrgentQueueUnsupported = errors.New("assistant queue reorder unsupported")
 
 // assistantInputKeep is how long a message whose lifecycle never comes (a Claude Code without command_lifecycle,
 // or one that started it before saying anything) is remembered; one it queued is kept until it says more.
@@ -315,4 +323,74 @@ func (n *Node) assistantSendNow(ctx context.Context, id string) error {
 		return refusal("nothing_queued", "nothing is queued for the conversation any more", nil)
 	}
 	return nil
+}
+
+// writeAssistantUrgent inserts an urgent message ahead of normal queued inputs on a live busy headless Claude process
+// (caller holds n.typing.lock and n.assistantLife.lock). When sendNow is true, it invokes Claude Code's interrupt with
+// send_now so the urgent message starts immediately and then re-enqueues any cancelled normal messages behind it.
+// Returns queued=true when the urgent message waits at the front of the queue rather than interrupting immediately.
+func (n *Node) writeAssistantUrgent(ctx context.Context, p *assistantProc, in assistantInput, sendNow bool) (bool, error) {
+	in.urgent = true
+	p.mu.Lock()
+	queue := p.queuedLocked()
+	p.mu.Unlock()
+	split := 0
+	for split < len(queue) && queue[split].urgent {
+		split++
+	}
+	var cancelled []assistantInput
+	for _, w := range queue[split:] {
+		ok, err := p.cancelQueued(ctx, w.id)
+		if err != nil {
+			for _, prev := range cancelled {
+				_ = n.writeQueuedAgain(p, prev)
+			}
+			if len(cancelled) == 0 {
+				return false, errUrgentQueueUnsupported
+			}
+			return false, err
+		}
+		if ok {
+			cancelled = append(cancelled, w)
+		}
+	}
+	if err := p.writeInput(in); err != nil {
+		for _, prev := range cancelled {
+			_ = n.writeQueuedAgain(p, prev)
+		}
+		return false, err
+	}
+	if sendNow {
+		raw, err := p.controlAnswer(ctx, map[string]any{"subtype": "interrupt", "send_now": true})
+		if err != nil {
+			for _, prev := range cancelled {
+				_ = n.writeQueuedAgain(p, prev)
+			}
+			if p.interjects() {
+				n.backgroundForeground(p)
+			}
+			n.notifySessionsSoon()
+			return true, nil
+		}
+		var a struct {
+			SendNow string `json:"send_now"`
+		}
+		_ = json.Unmarshal(raw, &a)
+		for _, prev := range cancelled {
+			if werr := n.writeQueuedAgain(p, prev); werr != nil {
+				n.logf("assistant %s: re-queue after urgent send_now: %v", short(p.id), werr)
+				break
+			}
+		}
+		n.notifySessionsSoon()
+		return false, nil
+	}
+	for _, prev := range cancelled {
+		if werr := n.writeQueuedAgain(p, prev); werr != nil {
+			n.logf("assistant %s: re-queue after urgent front-insert: %v", short(p.id), werr)
+			break
+		}
+	}
+	n.notifySessionsSoon()
+	return true, nil
 }

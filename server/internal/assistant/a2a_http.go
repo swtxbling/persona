@@ -69,7 +69,17 @@ func (t *a2aTask) wire(history *int, artifacts bool) a2aWireTask {
 	if t.State == a2aQueued {
 		meta["personaQueued"] = true
 	}
-	if view := t.view(); !view.WaitingSince.IsZero() {
+	if t.Priority != "" {
+		meta["personaPriority"] = t.Priority
+	}
+	if t.Interrupt {
+		meta["personaInterrupt"] = true
+	}
+	view := t.view()
+	if view.QueueAlerted {
+		meta["personaQueueAlerted"] = true
+	}
+	if !view.WaitingSince.IsZero() {
 		meta["personaWaitingSince"] = view.WaitingSince
 		meta["personaWaitingSeconds"] = view.WaitingSeconds
 		meta["personaWaitingReason"] = view.WaitingReason
@@ -155,12 +165,13 @@ type a2aRPCParams struct {
 		Push              json.RawMessage `json:"taskPushNotificationConfig"`
 		AcceptedModes     []string        `json:"acceptedOutputModes"`
 	} `json:"configuration"`
-	ContextID   string     `json:"contextId"`
-	Status      string     `json:"status"`
-	PageSize    int        `json:"pageSize"`
-	PageToken   string     `json:"pageToken"`
-	Artifacts   *bool      `json:"includeArtifacts"`
-	StatusAfter *time.Time `json:"statusTimestampAfter"`
+	ContextID   string         `json:"contextId"`
+	Status      string         `json:"status"`
+	PageSize    int            `json:"pageSize"`
+	PageToken   string         `json:"pageToken"`
+	Artifacts   *bool          `json:"includeArtifacts"`
+	StatusAfter *time.Time     `json:"statusTimestampAfter"`
+	Metadata    map[string]any `json:"metadata"`
 }
 
 type a2aRPCError struct {
@@ -345,7 +356,34 @@ func (s *Service) a2aSendRPC(ctx context.Context, st a2aStore, cfg assistantwire
 	}
 	text := strings.Join(parts, "\n\n")
 	if m.TaskID == "" {
-		return s.a2aStart(ctx, st, cfg, c, to, m.ID, m.ContextID, text, false, nil)
+		var opts a2aSendOptions
+		if p.Metadata != nil {
+			if raw, ok := p.Metadata["personaPriority"]; ok {
+				s, ok := raw.(string)
+				if !ok {
+					return nil, errA2AInvalid
+				}
+				opts.Priority = s
+			}
+			if raw, ok := p.Metadata["personaInterrupt"]; ok {
+				b, ok := raw.(bool)
+				if !ok {
+					return nil, errA2AInvalid
+				}
+				opts.Interrupt = b
+			}
+			if raw, ok := p.Metadata["personaOwnerAuthorized"]; ok {
+				b, ok := raw.(bool)
+				if !ok {
+					return nil, errA2AInvalid
+				}
+				opts.OwnerAuthorized = b
+			} else if opts.Priority != "" || opts.Interrupt {
+				// Authenticated owner devices (device:<id>) are owner-authorized when requesting urgent delivery.
+				opts.OwnerAuthorized = strings.HasPrefix(c.Owner, "device:")
+			}
+		}
+		return s.a2aStart(ctx, st, cfg, c, to, m.ID, m.ContextID, text, false, nil, opts)
 	}
 	t, err := s.a2aHTTPTask(ctx, st, cfg, c, to, m.TaskID)
 	if err != nil {

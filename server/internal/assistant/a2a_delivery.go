@@ -165,7 +165,15 @@ func (s *Service) a2aProcess(ctx context.Context, st a2aStore, cfg assistantwire
 		}
 	}
 	if t.State == a2aQueued {
-		return nil
+		if t.Interrupt && cfg.UrgentInterruptEnabled() && !s.a2aTargetMachineOffline(ctx, t.target()) {
+			if preempted, err := s.a2aPreemptActiveTask(ctx, st, cfg, t); preempted || err != nil {
+				return err
+			}
+		}
+		if alerted, err := s.a2aCheckQueueTimeout(ctx, st, cfg, t); alerted || err != nil {
+			return err
+		}
+		return s.a2aDeliverQueueTimeoutAlerts(ctx, st, cfg, t)
 	}
 	// If A2A subagent launches were disabled while a launch was still queued (never sent to a node),
 	// fail it explicitly even before the target computer comes back online. Already-attempted launches
@@ -193,6 +201,10 @@ func (s *Service) a2aProcess(ctx context.Context, st a2aStore, cfg assistantwire
 	if !offline && t.Launch != nil && t.Launch.Pending && !a2aTerminal(t.State) {
 		return s.a2aLaunch(ctx, st, t)
 	}
+	if alerted, err := s.a2aCheckQueueTimeout(ctx, st, cfg, t); alerted || err != nil {
+		return err
+	}
+	hasPendingMessage := false
 	for i, e := range t.Events {
 		if !a2aActiveDelivery(e) {
 			continue
@@ -206,6 +218,9 @@ func (s *Service) a2aProcess(ctx context.Context, st a2aStore, cfg assistantwire
 			}
 		}
 		to, from := t.target(), t.source()
+		if e.Kind == "message" {
+			hasPendingMessage = true
+		}
 		if offline && e.Kind == "message" {
 			if e.Delivery == a2aQueued {
 				if _, err := s.a2aSetWaitingReason(ctx, st, t, i, a2aComputerOfflineWaitingReason); err != nil {
@@ -225,10 +240,13 @@ func (s *Service) a2aProcess(ctx context.Context, st a2aStore, cfg assistantwire
 		if e.Kind != "message" {
 			to, from = from, to
 		}
-		changed, err := s.a2aDeliver(ctx, st, t, i, to, from)
-		if err != nil || changed || e.Kind == "message" {
+		changed, err := s.a2aDeliver(ctx, st, cfg, t, i, to, from)
+		if err != nil || changed {
 			return err
 		}
+	}
+	if hasPendingMessage {
+		return nil
 	}
 	if a2aTerminal(t.State) {
 		if !slices.ContainsFunc(t.Events, a2aActiveDelivery) {
@@ -343,7 +361,111 @@ func (s *Service) a2aObserveAnswer(ctx context.Context, st a2aStore, t *a2aTask)
 	return s.a2aSave(ctx, st, t)
 }
 
-func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int, to, from a2aRef) (bool, error) {
+func (s *Service) a2aCheckQueueTimeout(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, t *a2aTask) (bool, error) {
+	if a2aTerminal(t.State) {
+		return false, nil
+	}
+	alertAfter := cfg.QueueAlertAfter()
+	if alertAfter <= 0 {
+		return false, nil
+	}
+	idx := -1
+	for i := len(t.Events) - 1; i >= 0; i-- {
+		if t.Events[i].Kind == "message" {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false, nil
+	}
+	e := &t.Events[idx]
+	if e.Delivery != a2aQueued || !e.QueueAlertSentAt.IsZero() {
+		return false, nil
+	}
+	now := s.a2aWakes.clock().UTC()
+	since := e.At
+	if since.IsZero() {
+		since = t.Created
+	}
+	if since.IsZero() || now.Sub(since) < alertAfter {
+		return false, nil
+	}
+	e.QueueAlertSentAt = now
+	t.QueueAlertAt = nil
+	if len(t.Events) < a2aMaxEvents-2 {
+		waited := a2aFormatWait(now.Sub(since))
+		why := a2aWaitingReason(*e)
+		if t.State == a2aQueued {
+			why = "Waiting behind an earlier active task in the receiving session's queue."
+			if e.DeliveryReason != "" {
+				why += " " + e.DeliveryReason
+			}
+		}
+		alertText := fmt.Sprintf("Queued A2A message for %s/%s has waited %s without delivery. %s", t.TargetMachine, t.TargetSession, waited, why)
+		ev := a2aEvent{ID: randomHex(16), Kind: "progress", Text: alertText, QueueTimeout: true}
+		if t.SourceSession != "" && t.Wake {
+			ev.Delivery = a2aQueued
+		}
+		t.append(ev)
+	}
+	if err := s.a2aSave(ctx, st, t); err != nil {
+		return false, err
+	}
+	s.a2aSignal()
+	return true, nil
+}
+
+func (s *Service) a2aDeliverQueueTimeoutAlerts(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, t *a2aTask) error {
+	for i, e := range t.Events {
+		if !e.QueueTimeout || !a2aActiveDelivery(e) {
+			continue
+		}
+		changed, err := s.a2aDeliver(ctx, st, cfg, t, i, t.source(), t.target())
+		if err != nil || changed {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) a2aPreemptActiveTask(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, urgent *a2aTask) (bool, error) {
+	if !urgent.Interrupt || !cfg.UrgentInterruptEnabled() {
+		return false, nil
+	}
+	if sess, ok, err := s.sessionNow(ctx, urgent.TargetMachine, urgent.TargetSession); err == nil && ok {
+		sess = s.a2aDecorated(sess)
+		if sess.Assistant && !urgent.OwnerAuthorized && s.a2aOwnerTurnActive(urgent.TargetSession, s.a2aWakes.clock()) {
+			return false, nil
+		}
+	}
+	rows, err := st.A2AList(ctx, "", urgent.TargetMachine, urgent.TargetSession, "", "", "", true, nil, 16)
+	if err != nil {
+		return false, err
+	}
+	for i := range rows {
+		r := rows[i]
+		if r.ID == urgent.ID || r.State == a2aQueued || a2aTerminal(r.State) {
+			continue
+		}
+		active, err := decodeA2A(&r, nil)
+		if err != nil || active == nil {
+			continue
+		}
+		// Never preempt another urgent interrupting task; preserve FIFO among urgent interrupts.
+		if active.Priority == a2aPriorityUrgent && active.Interrupt {
+			return false, nil
+		}
+		active.fail(fmt.Sprintf("Preempted by urgent A2A task %s.", urgent.ID), true)
+		if err := s.a2aSave(ctx, st, active); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, t *a2aTask, i int, to, from a2aRef) (bool, error) {
 	e := &t.Events[i]
 	id := a2aDeliveryID(t.ID, e.Seq)
 	if e.Delivery != a2aQueued {
@@ -375,7 +497,8 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 	}
 	sess = s.a2aDecorated(sess) // the node's row: the hub's Assistant flag, which a2aTaskSendable and a2aResumeAllowed read
 	now := s.a2aWakes.clock()
-	if sess.Assistant && s.a2aOwnerTurnActive(to.Session, now) {
+	ownerTurnBypass := e.Kind == "message" && t.OwnerAuthorized && t.Interrupt && cfg.UrgentInterruptEnabled()
+	if sess.Assistant && !ownerTurnBypass && s.a2aOwnerTurnActive(to.Session, now) {
 		if _, err := s.a2aSetWaitingReason(ctx, st, t, i, a2aOwnerTurnWaitingReason); err != nil {
 			return false, err
 		}
@@ -384,7 +507,16 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 	allowSubagent := t.Launch != nil && t.target() == to
 	assistantWake := a2aAssistantWakeAllowed(sess, t, to)
 	resume := !assistantWake && e.Kind != "message" && a2aResumeAllowed(sess, allowSubagent, a2aOwnSource(t, to))
-	if !assistantWake && !resume && (!a2aTaskSendable(sess, t, to) || !a2aIdle(sess)) {
+	urgentQueue := e.Kind == "message" && t.Priority == a2aPriorityUrgent && cfg.PriorityQueueEnabled()
+	urgentInterrupt := e.Kind == "message" && t.Interrupt && cfg.UrgentInterruptEnabled() && e.InterruptedAt.IsZero()
+	settledAfterInterrupt := e.Kind == "message" && !e.InterruptedAt.IsZero() &&
+		!sess.Starting && len(sess.Queued) == 0 && sess.Status == proto.StatusInterrupted
+	canPreemptBusy := (urgentQueue || urgentInterrupt) && a2aTaskSendable(sess, t, to) &&
+		!sess.Starting && sess.Status != proto.StatusOffline && !a2aStopped(sess)
+	allowBusySend := urgentInterrupt && canPreemptBusy ||
+		urgentQueue && canPreemptBusy && sess.Assistant && sess.Agent == "claude" ||
+		settledAfterInterrupt && a2aTaskSendable(sess, t, to)
+	if !assistantWake && !resume && !allowBusySend && (!a2aTaskSendable(sess, t, to) || !a2aIdle(sess)) {
 		if reason := a2aCannotDeliverReason(sess, e.Kind == "message"); reason != "" {
 			if _, err := s.a2aSetWaitingReason(ctx, st, t, i, reason); err != nil {
 				return false, err
@@ -460,6 +592,12 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 	params := map[string]any{
 		"session_id": to.Session, "text": text, "client_msg_id": id, "message_source": a2aMessageSource(from),
 	}
+	if e.Kind == "message" && (urgentQueue || urgentInterrupt || settledAfterInterrupt) {
+		params["a2a_priority"] = a2aPriorityUrgent
+	}
+	if urgentInterrupt && !a2aIdle(sess) {
+		params["a2a_interrupt"] = true
+	}
 	if resume {
 		if sess.Capabilities.A2AWakeOnSend {
 			params["a2a_wake_on_send"] = true
@@ -518,6 +656,8 @@ func (s *Service) a2aSendNodeWithOutcome(ctx context.Context, st a2aStore, taskI
 		reason = "The node could not accept the request; waiting for a live, idle session."
 		var re *rpc.Error
 		switch {
+		case errors.As(callErr, &re) && re.Code == "a2a_turn_interrupted":
+			reason = a2aTurnInterruptedWaitingReason
 		case errors.As(callErr, &re) && re.Code == proto.CodeAgentStopped:
 			reason = a2aSessionStoppedWaitingReason
 			if assistantWake {
@@ -555,7 +695,8 @@ func a2aPrompt(t *a2aTask, e *a2aEvent, from a2aRef, language, executable string
 		state = t.State
 	}
 	text := prompts.RenderA2AMessage(prompts.A2AMessage{ID: t.ID, Sender: source.Title, State: state,
-		Request: e.Kind == "message", Text: e.Text, Language: language, Executable: executable})
+		Request: e.Kind == "message", Urgent: e.Kind == "message" && t.Priority == a2aPriorityUrgent,
+		Text: e.Text, Language: language, Executable: executable})
 	return prompts.RelayMessageText(text, source, a2aDeliveryID(t.ID, e.Seq))
 }
 
@@ -814,7 +955,7 @@ func a2aNoDelivery(err error) bool {
 		return false
 	}
 	return nodeDelivered(re) == "none" || re.Code == devicewire.CodeMachineOffline || re.Code == devicewire.CodeNoDevice ||
-		re.Code == "a2a_session_busy" || re.Code == proto.CodeAgentStopped
+		re.Code == "a2a_session_busy" || re.Code == "a2a_turn_interrupted" || re.Code == proto.CodeAgentStopped
 }
 
 func a2aIdle(sess proto.Session) bool {
@@ -835,6 +976,9 @@ func (s *Service) a2aReceipt(ctx context.Context, st a2aStore, id string, seq in
 		if len(reasons) != 0 {
 			e.DeliveryReason = reasons[0]
 		}
+		if receipt == a2aQueued && e.DeliveryReason == a2aTurnInterruptedWaitingReason && e.InterruptedAt.IsZero() {
+			e.InterruptedAt = s.a2aWakes.clock().UTC()
+		}
 		if receipt == a2aQueued {
 			if changed, err := s.a2aExpireDelivery(ctx, st, t, seq-1); changed || err != nil {
 				if errors.Is(err, errA2AConflict) {
@@ -843,8 +987,16 @@ func (s *Service) a2aReceipt(ctx context.Context, st a2aStore, id string, seq in
 				return err
 			}
 		}
-		if receipt == a2aDelivered && e.Kind == "message" && t.State == a2aSubmitted {
-			t.append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aWorking})
+		if receipt == a2aDelivered && e.Kind == "message" {
+			t.QueueAlertAt = nil
+			for j := range t.Events {
+				if t.Events[j].QueueTimeout && t.Events[j].Delivery == a2aQueued {
+					t.Events[j].Delivery = a2aDiscarded
+				}
+			}
+			if t.State == a2aSubmitted {
+				t.append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aWorking})
+			}
 		}
 		if err := s.a2aSave(ctx, st, t); !errors.Is(err, errA2AConflict) {
 			if err == nil && receipt == a2aDelivered {

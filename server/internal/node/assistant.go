@@ -1613,12 +1613,29 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		werr := controlErr
 		if werr == nil {
 			sentAt := time.Now()
-			werr = p.writeInput(in) // a new id each attempt: a process that died may have written the last one down
-			if werr == nil {
-				if !wasBusy {
-					n.ttft.arm(id, sentAt, "")
+			if mode, ok := a2aSendModeFrom(ctx); ok && (mode.urgent || mode.interrupt) && !fresh && wasBusy && p.agent == "claude" {
+				var queued bool
+				queued, werr = n.writeAssistantUrgent(ctx, p, in, mode.interrupt)
+				if errors.Is(werr, errUrgentQueueUnsupported) {
+					p.mu.Lock()
+					p.busy = wasBusy
+					p.mu.Unlock()
+					return "", a2aBusy()
 				}
-				n.commitModelChoice(id, execution)
+				if werr == nil {
+					if queued {
+						markSendQueued(ctx)
+					}
+					n.commitModelChoice(id, execution)
+				}
+			} else {
+				werr = p.writeInput(in) // a new id each attempt: a process that died may have written the last one down
+				if werr == nil {
+					if !wasBusy {
+						n.ttft.arm(id, sentAt, "")
+					}
+					n.commitModelChoice(id, execution)
+				}
 			}
 			timing.mark("input_written", werr == nil)
 		}

@@ -47,19 +47,22 @@ func (s *Service) a2aTool(ctx context.Context, ref a2aRef, name string, args jso
 
 type a2aToolArgs struct {
 	a2aRef
-	Task           string `json:"task_id"`
-	ID             string `json:"message_id"`
-	Context        string `json:"context_id"`
-	Text           string `json:"text"`
-	State          string `json:"state"`
-	Wake           *bool  `json:"wake"`
-	Before         string `json:"before"`
-	CWD            string `json:"cwd"`
-	Launcher       string `json:"launcher"`
-	Tier           string `json:"tier"`
-	PermissionMode string `json:"permission_mode"`
-	Presets        bool   `json:"presets"`
-	Turns          int    `json:"turns"`
+	Task            string `json:"task_id"`
+	ID              string `json:"message_id"`
+	Context         string `json:"context_id"`
+	Text            string `json:"text"`
+	State           string `json:"state"`
+	Wake            *bool  `json:"wake"`
+	Priority        string `json:"priority"`
+	OwnerAuthorized bool   `json:"owner_authorized"`
+	Interrupt       bool   `json:"interrupt"`
+	Before          string `json:"before"`
+	CWD             string `json:"cwd"`
+	Launcher        string `json:"launcher"`
+	Tier            string `json:"tier"`
+	PermissionMode  string `json:"permission_mode"`
+	Presets         bool   `json:"presets"`
+	Turns           int    `json:"turns"`
 }
 
 type a2aTaskView struct {
@@ -69,6 +72,9 @@ type a2aTaskView struct {
 	Target         a2aRef     `json:"target"`
 	State          string     `json:"state"`
 	Queued         bool       `json:"queued,omitempty"`
+	Priority       string     `json:"priority,omitempty"`
+	Interrupt      bool       `json:"interrupt,omitempty"`
+	QueueAlerted   bool       `json:"queue_alerted,omitempty"`
 	Events         []a2aEvent `json:"events"`
 	Disconnected   bool       `json:"target_disconnected,omitempty"`
 	WaitingSince   time.Time  `json:"waiting_since,omitzero"`
@@ -77,25 +83,41 @@ type a2aTaskView struct {
 }
 
 func (t *a2aTask) view() a2aTaskView {
-	out := a2aTaskView{ID: t.ID, Context: t.Context, Source: t.source(), Target: t.target(), State: t.State, Queued: t.State == a2aQueued, Events: t.Events, Disconnected: t.Disconnected}
-	if !a2aTerminal(t.State) {
-		for i := len(t.Events) - 1; i >= 0; i-- {
-			e := t.Events[i]
-			if e.Kind != "message" {
-				continue
-			}
-			if e.Delivery == a2aQueued {
-				out.WaitingSince, out.WaitingReason = e.At, a2aWaitingReason(e)
-				if t.State == a2aQueued {
-					out.WaitingReason = "Waiting behind an earlier task in the receiving session's FIFO."
-					if e.DeliveryReason != "" {
-						out.WaitingReason += " " + e.DeliveryReason
-					}
-				}
-				out.WaitingSeconds = max(0, int64(time.Since(e.At).Seconds()))
-			}
-			break
+	out := a2aTaskView{
+		ID:           t.ID,
+		Context:      t.Context,
+		Source:       t.source(),
+		Target:       t.target(),
+		State:        t.State,
+		Queued:       t.State == a2aQueued,
+		Priority:     t.Priority,
+		Interrupt:    t.Interrupt,
+		Events:       t.Events,
+		Disconnected: t.Disconnected,
+	}
+	for i := len(t.Events) - 1; i >= 0; i-- {
+		e := t.Events[i]
+		if e.Kind != "message" {
+			continue
 		}
+		if !e.QueueAlertSentAt.IsZero() {
+			out.QueueAlerted = true
+		}
+		if !a2aTerminal(t.State) && e.Delivery == a2aQueued {
+			out.WaitingSince, out.WaitingReason = e.At, a2aWaitingReason(e)
+			if t.State == a2aQueued {
+				if t.Priority == a2aPriorityUrgent {
+					out.WaitingReason = "Queued at urgent priority ahead of normal tasks in the receiving session's queue."
+				} else {
+					out.WaitingReason = "Waiting behind an earlier task in the receiving session's FIFO."
+				}
+				if e.DeliveryReason != "" {
+					out.WaitingReason += " " + e.DeliveryReason
+				}
+			}
+			out.WaitingSeconds = max(0, int64(time.Since(e.At).Seconds()))
+		}
+		break
 	}
 	return out
 }
@@ -152,6 +174,10 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 			} else if err := s.a2aCanSendMessage(ctx, c.Ref, a.a2aRef, a.Text); err != nil {
 				return nil, err
 			}
+			opts := a2aSendOptions{Priority: a.Priority, OwnerAuthorized: a.OwnerAuthorized, Interrupt: a.Interrupt}
+			if _, err := s.resolveA2ASendOptions(ctx, cfg, c, launch, opts); err != nil {
+				return nil, err
+			}
 			if old, err := decodeA2A(st.A2ARequest(ctx, c.Owner, a.ID)); err == nil && old == nil && a2aValidID(a.ID) && a2aValidText(a.Text) &&
 				a.a2aRef != c.Ref && (launch != nil || s.a2aAllowed(ctx, cfg, a.a2aRef)) {
 				// A new hand-off, not a retry of one already made (a2aStart answers those). Its tier is resolved, or
@@ -171,7 +197,7 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 					return nil, err
 				}
 			}
-			t, err = s.a2aStart(ctx, st, cfg, c, a.a2aRef, a.ID, a.Context, a.Text, a.Wake == nil || *a.Wake, launch)
+			t, err = s.a2aStart(ctx, st, cfg, c, a.a2aRef, a.ID, a.Context, a.Text, a.Wake == nil || *a.Wake, launch, opts)
 			break
 		}
 		if t, err := s.a2aGet(ctx, st, cfg, c, a.Task); err == nil && t.Owner == c.Owner && t.State == a2aInput &&

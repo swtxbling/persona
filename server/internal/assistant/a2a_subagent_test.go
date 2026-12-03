@@ -24,35 +24,106 @@ type memA2AStore struct {
 	memStore
 	mu            sync.Mutex
 	rows          map[string]db.A2ARow
+	nextChecks    map[string]*time.Time
 	launchQueries int
 }
 
 func newMemA2AStore() *memA2AStore {
-	return &memA2AStore{rows: map[string]db.A2ARow{}}
+	return &memA2AStore{rows: map[string]db.A2ARow{}, nextChecks: map[string]*time.Time{}}
+}
+
+func memA2ABody(raw json.RawMessage) a2aBody {
+	var body a2aBody
+	_ = json.Unmarshal(raw, &body)
+	return body
 }
 
 func (m *memA2AStore) A2ACreate(_ context.Context, r db.A2ARow) (*db.A2ARow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.nextChecks == nil {
+		m.nextChecks = map[string]*time.Time{}
+	}
 	for _, old := range m.rows {
 		if old.Owner == r.Owner && old.Request == r.Request {
 			cp := old
 			return &cp, nil
 		}
 	}
+	now := time.Now().UTC()
 	if r.Created.IsZero() {
-		r.Created = time.Now().UTC()
+		r.Created = now
 	}
+	for _, old := range m.rows {
+		if old.TargetMachine == r.TargetMachine && old.TargetSession == r.TargetSession && !r.Created.After(old.Created) {
+			r.Created = old.Created.Add(time.Microsecond)
+		}
+	}
+	body := memA2ABody(r.Body)
 	if r.State == a2aSubmitted {
-		for _, old := range m.rows {
-			if old.TargetMachine == r.TargetMachine && old.TargetSession == r.TargetSession && !a2aTerminal(old.State) {
-				r.State = a2aQueued
-				break
+		if body.Priority == a2aPriorityUrgent {
+			hasNonSubmittedActive := false
+			var demoteID string
+			for id, old := range m.rows {
+				if old.TargetMachine != r.TargetMachine || old.TargetSession != r.TargetSession {
+					continue
+				}
+				if old.State == a2aWorking || old.State == a2aInput || old.State == a2aAuth {
+					hasNonSubmittedActive = true
+					break
+				}
+				if old.State == a2aSubmitted {
+					ob := memA2ABody(old.Body)
+					unsent := ob.Priority != a2aPriorityUrgent &&
+						(ob.Launch == nil || !ob.Launch.Pending) &&
+						slices.ContainsFunc(ob.Events, func(e a2aEvent) bool { return e.Kind == "message" && e.Delivery == a2aQueued }) &&
+						!slices.ContainsFunc(ob.Events, func(e a2aEvent) bool {
+							return e.Kind == "message" && (e.Delivery == a2aSending || e.Delivery == a2aUncertain || e.Delivery == a2aDelivered)
+						})
+					if unsent {
+						demoteID = id
+					}
+				}
 			}
+			if !hasNonSubmittedActive && demoteID != "" {
+				old := m.rows[demoteID]
+				old.State = a2aQueued
+				old.Revision++
+				m.rows[demoteID] = old
+				ob := memA2ABody(old.Body)
+				if ob.QueueAlertAt != nil {
+					at := ob.QueueAlertAt.UTC()
+					m.nextChecks[demoteID] = &at
+				} else {
+					delete(m.nextChecks, demoteID)
+				}
+			}
+		}
+		for _, old := range m.rows {
+			if old.TargetMachine != r.TargetMachine || old.TargetSession != r.TargetSession || a2aTerminal(old.State) {
+				continue
+			}
+			if body.Priority == a2aPriorityUrgent && old.State == a2aQueued {
+				continue
+			}
+			r.State = a2aQueued
+			break
 		}
 	}
 	r.Revision = 1
 	m.rows[r.ID] = r
+	if r.State != a2aQueued {
+		t := now
+		m.nextChecks[r.ID] = &t
+	} else if body.Interrupt {
+		t := now
+		m.nextChecks[r.ID] = &t
+	} else if body.QueueAlertAt != nil {
+		at := body.QueueAlertAt.UTC()
+		m.nextChecks[r.ID] = &at
+	} else {
+		delete(m.nextChecks, r.ID)
+	}
 	cp := r
 	return &cp, nil
 }
@@ -109,24 +180,72 @@ func (m *memA2AStore) A2ACount(ctx context.Context, owner, machine, session, con
 	return len(rows), err
 }
 
-func (m *memA2AStore) A2AUpdate(_ context.Context, r db.A2ARow, _ time.Time, _ *time.Time) (bool, error) {
+func (m *memA2AStore) A2AUpdate(_ context.Context, r db.A2ARow, _ time.Time, next *time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.nextChecks == nil {
+		m.nextChecks = map[string]*time.Time{}
+	}
 	old, ok := m.rows[r.ID]
 	if !ok || old.Revision != r.Revision {
 		return false, nil
 	}
 	r.Revision++
 	m.rows[r.ID] = r
+	if next != nil {
+		t := next.UTC()
+		m.nextChecks[r.ID] = &t
+	} else {
+		delete(m.nextChecks, r.ID)
+	}
+	if a2aTerminal(r.State) {
+		hasActive := false
+		var best *db.A2ARow
+		bestUrgent := false
+		for _, cand := range m.rows {
+			if cand.TargetMachine != r.TargetMachine || cand.TargetSession != r.TargetSession {
+				continue
+			}
+			if cand.State == a2aSubmitted || cand.State == a2aWorking || cand.State == a2aInput || cand.State == a2aAuth {
+				hasActive = true
+				break
+			}
+			if cand.State != a2aQueued {
+				continue
+			}
+			urgent := memA2ABody(cand.Body).Priority == a2aPriorityUrgent
+			if best == nil ||
+				(urgent && !bestUrgent) ||
+				(urgent == bestUrgent && (cand.Created.Before(best.Created) || (cand.Created.Equal(best.Created) && cand.ID < best.ID))) {
+				cp := cand
+				best = &cp
+				bestUrgent = urgent
+			}
+		}
+		if !hasActive && best != nil {
+			best.State = a2aSubmitted
+			best.Revision++
+			m.rows[best.ID] = *best
+			now := time.Now().UTC()
+			m.nextChecks[best.ID] = &now
+		}
+	}
 	return true, nil
 }
 
 func (m *memA2AStore) A2AClaim(_ context.Context, limit int) ([]db.A2ARow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := time.Now().UTC()
 	var out []db.A2ARow
 	for _, r := range m.rows {
-		if !a2aTerminal(r.State) && r.State != a2aQueued {
+		due := false
+		if nc, ok := m.nextChecks[r.ID]; ok && nc != nil {
+			due = !nc.After(now)
+		} else if !a2aTerminal(r.State) && r.State != a2aQueued {
+			due = true
+		}
+		if due {
 			out = append(out, r)
 			if limit > 0 && len(out) >= limit {
 				break

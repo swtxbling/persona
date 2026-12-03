@@ -21,6 +21,7 @@ const (
 	a2aOwnerTurnWaitingReason        = "Waiting for the owner's active turn in the receiving assistant conversation to finish."
 	a2aWakingWaitingReason           = "Waking the idle-released assistant conversation to deliver this request."
 	a2aWakeCoalescedWaitingReason    = "A wake for the receiving assistant conversation is already in progress; waiting for it to become live and idle."
+	a2aTurnInterruptedWaitingReason  = "Interrupted the receiving session's active turn for an urgent request; waiting for it to settle."
 )
 
 var (
@@ -302,7 +303,7 @@ func (s *Service) a2aPlanDelivery(ctx context.Context, t *a2aTask, sess proto.Se
 	if s.a2aTargetMachineOffline(ctx, to) {
 		return a2aComputerOfflineWaitingReason, true, nil
 	}
-	if sess.Assistant && s.a2aOwnerTurnActive(to.Session, now) {
+	if sess.Assistant && !(t.OwnerAuthorized && t.Interrupt) && s.a2aOwnerTurnActive(to.Session, now) {
 		return a2aOwnerTurnWaitingReason, false, nil
 	}
 	if sess.Status != proto.StatusOffline {
@@ -513,7 +514,8 @@ func a2aIsManagedWaitingReason(reason string) bool {
 		a2aSessionStoppedWaitingReason,
 		a2aOwnerTurnWaitingReason,
 		a2aWakingWaitingReason,
-		a2aWakeCoalescedWaitingReason:
+		a2aWakeCoalescedWaitingReason,
+		a2aTurnInterruptedWaitingReason:
 		return true
 	}
 	return strings.HasPrefix(reason, "cannot wake the receiving assistant conversation:")

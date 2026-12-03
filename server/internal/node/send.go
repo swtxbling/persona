@@ -17,8 +17,39 @@ import (
 
 type a2aIdleKey struct{}
 
+type a2aSendMode struct {
+	wake      bool
+	urgent    bool
+	interrupt bool
+}
+
+func a2aSendModeFrom(ctx context.Context) (a2aSendMode, bool) {
+	switch v := ctx.Value(a2aIdleKey{}).(type) {
+	case a2aSendMode:
+		return v, true
+	case bool:
+		return a2aSendMode{wake: v}, true
+	default:
+		return a2aSendMode{}, false
+	}
+}
+
 func a2aBusy() error {
 	return refusal("a2a_session_busy", "A2A delivery is waiting for a live, idle session", nil)
+}
+
+func a2aTurnInterrupted() error {
+	return refusal("a2a_turn_interrupted", "interrupted the busy turn for an urgent A2A request; retrying once settled", map[string]any{"delivered": "none"})
+}
+
+func (n *Node) assistantCanUrgentQueue(id string) bool {
+	if id == "" || !n.isAssistantSession(id) {
+		return false
+	}
+	n.mu.Lock()
+	p := n.procs[id]
+	n.mu.Unlock()
+	return p != nil && p.alive() && p.agent == "claude"
 }
 
 func (n *Node) a2aSessionReady(ctx context.Context, id string, wake, refresh bool) error {
@@ -55,13 +86,93 @@ func (n *Node) a2aSessionReady(ctx context.Context, id string, wake, refresh boo
 	return a2aBusy()
 }
 
+func (n *Node) a2aSessionReadyWithMode(ctx context.Context, id string, mode a2aSendMode, refresh bool) error {
+	err := n.a2aSessionReady(ctx, id, mode.wake, refresh)
+	if err == nil || (!mode.urgent && !mode.interrupt) {
+		return err
+	}
+	if rpcCode(err) != "a2a_session_busy" {
+		return err
+	}
+	for _, sess := range n.sessionList(ctx, false) {
+		if sess.SessionID != id || sess.Archived || sess.Starting {
+			continue
+		}
+		if sess.Status == proto.StatusOffline {
+			return err
+		}
+		if sess.Status == proto.StatusInterrupted && len(sess.Queued) == 0 {
+			return nil
+		}
+		if n.assistantCanUrgentQueue(id) {
+			return nil
+		}
+		return a2aBusy()
+	}
+	return a2aBusy()
+}
+
+// a2aInterruptBusyTurn interrupts the active turn of a live non-Claude session for an urgent A2A message
+// without recording proto.StopUser, so the urgent message can deliver immediately once the turn settles.
+func (n *Node) a2aInterruptBusyTurn(ctx context.Context, id string) (bool, error) {
+	liveBusy := false
+	for _, sess := range n.sessionList(ctx, false) {
+		if sess.SessionID != id {
+			continue
+		}
+		if sess.Archived || sess.Starting || sess.Status == proto.StatusOffline {
+			return false, nil
+		}
+		if sess.Status == proto.StatusWorking || len(sess.Queued) > 0 {
+			liveBusy = true
+		}
+		break
+	}
+	if !liveBusy {
+		return false, nil
+	}
+	if n.isAssistantSession(id) {
+		if n.runtimeAssistant(id) {
+			return true, n.assistantInterruptRuntime(ctx, id)
+		}
+		n.mu.Lock()
+		p := n.procs[id]
+		n.mu.Unlock()
+		if p != nil && p.cx != nil && p.alive() {
+			ictx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			if err := p.cx.interrupt(ictx); err != nil {
+				return false, err
+			}
+			p.mu.Lock()
+			p.turnInterrupted = true
+			p.mu.Unlock()
+			return true, nil
+		}
+		return false, nil
+	}
+	if n.runtimes != nil {
+		if h, _, ok := n.runtimes.belongs(id); ok && h != nil {
+			return true, n.assistantInterruptRuntime(ctx, id)
+		}
+	}
+	if _, live := n.agent(id); live {
+		if err := n.keys(ctx, id, []string{"esc"}, ""); err != nil {
+			return false, err
+		}
+		n.notifySessionsSoon()
+		return true, nil
+	}
+	return false, nil
+}
+
 func (n *Node) a2aIdleSession(ctx context.Context, id string, wake, refresh bool) bool {
 	return n.a2aSessionReady(ctx, id, wake, refresh) == nil
 }
 
 func (n *Node) a2aSendReady(ctx context.Context, id string) error {
-	if wake, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a {
-		return n.a2aSessionReady(ctx, id, wake, false)
+	if mode, a2a := a2aSendModeFrom(ctx); a2a {
+		return n.a2aSessionReadyWithMode(ctx, id, mode, false)
 	}
 	return nil
 }

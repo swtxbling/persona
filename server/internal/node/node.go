@@ -1072,6 +1072,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ResumeSessionID         string             `json:"resume_session_id"`
 		ResumeAutomatic         bool               `json:"resume_automatic"`
 		A2AWakeOnSend           bool               `json:"a2a_wake_on_send"`
+		A2APriority             string             `json:"a2a_priority"`
+		A2AInterrupt            bool               `json:"a2a_interrupt"`
 		ResumeOutsideHealth     bool               `json:"resume_outside_health"` // session.start: an extension's resume the hub does not list (resumeOutsideHealth)
 		Host                    string             `json:"host"`                  // session.start: the enabled host to open in ("" the default host, #2576)
 		TaskID                  string             `json:"task_id"`
@@ -1217,10 +1219,20 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// This path is called by the manager's delivery queue. The separate
 		// method prevents older nodes from ignoring the idle-only guard.
 		id := n.resolveSessionAlias("session.send", p.SessionID)
-		if err := n.a2aSessionReady(ctx, id, p.A2AWakeOnSend, true); err != nil {
+		mode := a2aSendMode{
+			wake:      p.A2AWakeOnSend,
+			urgent:    p.A2APriority == "urgent",
+			interrupt: p.A2AInterrupt && p.A2APriority == "urgent",
+		}
+		if err := n.a2aSessionReadyWithMode(ctx, id, mode, true); err != nil {
+			if mode.interrupt && rpcCode(err) == "a2a_session_busy" {
+				if interrupted, ierr := n.a2aInterruptBusyTurn(ctx, id); ierr == nil && interrupted {
+					return nil, a2aTurnInterrupted()
+				}
+			}
 			return nil, err
 		}
-		return n.handleMethod(context.WithValue(ctx, a2aIdleKey{}, p.A2AWakeOnSend), "session.send", params)
+		return n.handleMethod(context.WithValue(ctx, a2aIdleKey{}, mode), "session.send", params)
 	}
 	if method == "session.a2a.wake" {
 		id := n.resolveAlias(p.SessionID)

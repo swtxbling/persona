@@ -86,6 +86,24 @@ func TestA2AMessageEmptyExecutableMatchesLegacyBytes(t *testing.T) {
 	}
 }
 
+func TestA2AMessageUrgentBanner(t *testing.T) {
+	wantLine := map[string]string{
+		"":        "[Urgent / P0] Prioritize this message.",
+		"en":      "[Urgent / P0] Prioritize this message.",
+		"zh-Hans": "[紧急消息 / P0] 请优先处理。",
+		"ja":      "[緊急メッセージ / P0] 優先的に対応してください。",
+	}
+	for lang, line := range wantLine {
+		got := RenderA2AMessage(A2AMessage{
+			ID: "task-id", Sender: "machine/session", State: "submitted",
+			Text: "Urgent task.", Language: lang, Request: true, Urgent: true,
+		})
+		if !strings.Contains(got, "\n"+line+"\n") {
+			t.Fatalf("lang=%q missing urgent banner %q in %q", lang, line, got)
+		}
+	}
+}
+
 func TestA2AMessageWithExecutable(t *testing.T) {
 	paths := []string{
 		`/opt/task tools/persona-node`,

@@ -46,14 +46,41 @@ type AgentsConfig struct {
 // list narrows that scope. PublicURL enables the authenticated HTTP interface.
 // Launch defaults to enabled (nil or true) within the allowed machine scope;
 // set Launch to false to keep A2A messaging while disabling new session launches.
+// PriorityQueue, UrgentInterrupt, and QueueAlertMinutes are opt-in switches
+// (off/0 by default, keeping standard FIFO queuing and silent waiting unchanged).
 type A2AConfig struct {
 	Machines  []string `json:"machines,omitzero"`
 	PublicURL string   `json:"public_url,omitempty"`
 	Launch    *bool    `json:"launch,omitempty"`
+	// PriorityQueue allows urgent (P0 or owner-authorized) A2A messages to jump ahead
+	// of normal queued tasks and front-queue on busy headless Claude conversations. Off unless true.
+	PriorityQueue *bool `json:"priority_queue,omitempty"`
+	// UrgentInterrupt allows urgent (P0 or owner-authorized) A2A messages with interrupt
+	// requested to interrupt a busy target's active turn and deliver promptly. Off unless true.
+	UrgentInterrupt *bool `json:"urgent_interrupt,omitempty"`
+	// QueueAlertMinutes reminds the sending session once after a queued A2A message waits
+	// this many minutes without delivery. Zero or unset disables queue timeout reminders.
+	QueueAlertMinutes int `json:"queue_alert_minutes,omitempty"`
 }
 
 // LaunchAllowed reports whether A2A may start new subagent sessions in scope (default true).
 func (c A2AConfig) LaunchAllowed() bool { return c.Launch == nil || *c.Launch }
+
+// PriorityQueueEnabled reports whether urgent A2A messages may jump ahead of normal queued tasks (default false).
+func (c A2AConfig) PriorityQueueEnabled() bool { return c.PriorityQueue != nil && *c.PriorityQueue }
+
+// UrgentInterruptEnabled reports whether urgent A2A messages may interrupt a busy target's active turn (default false).
+func (c A2AConfig) UrgentInterruptEnabled() bool {
+	return c.UrgentInterrupt != nil && *c.UrgentInterrupt
+}
+
+// QueueAlertAfter returns how long a queued A2A message waits before reminding its sender (0 when disabled).
+func (c A2AConfig) QueueAlertAfter() time.Duration {
+	if c.QueueAlertMinutes <= 0 {
+		return 0
+	}
+	return time.Duration(c.QueueAlertMinutes) * time.Minute
+}
 
 const ScopeA2A = "agents.a2a"
 

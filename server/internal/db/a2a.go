@@ -39,6 +39,20 @@ func a2aTerminalState(state string) bool {
 	return state == "completed" || state == "failed" || state == "canceled"
 }
 
+type a2aCreateMeta struct {
+	Priority     string     `json:"priority,omitempty"`
+	Interrupt    bool       `json:"interrupt,omitempty"`
+	QueueAlertAt *time.Time `json:"queue_alert_at,omitempty"`
+}
+
+func parseA2ACreateMeta(body json.RawMessage) a2aCreateMeta {
+	var meta a2aCreateMeta
+	if len(body) > 0 {
+		_ = json.Unmarshal(body, &meta)
+	}
+	return meta
+}
+
 func lockA2ATarget(ctx context.Context, tx pgx.Tx, machine, session string) error {
 	key := fmt.Sprintf("a2a_target:%d:%s:%s", len(machine), machine, session)
 	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key)
@@ -63,27 +77,80 @@ func (d *DB) A2ACreate(ctx context.Context, r A2ARow) (*A2ARow, error) {
 			return nil
 		}
 		state := r.State
+		meta := parseA2ACreateMeta(r.Body)
 		if state == "submitted" {
+			// When an urgent task arrives while only an unsent normal task sits at the active head,
+			// demote that normal task back to queued (preserving its created_at) so the urgent task
+			// takes the active head atomically under lockA2ATarget.
+			if meta.Priority == "urgent" {
+				_, err := tx.Exec(ctx, `UPDATE a2a_tasks
+					SET state='queued',
+						revision=revision+1,
+						next_check=CASE
+							WHEN body->>'queue_alert_at' IS NOT NULL AND body->>'queue_alert_at' <> ''
+								THEN (body->>'queue_alert_at')::timestamptz
+							ELSE NULL
+						END
+					WHERE id = (
+						SELECT id FROM a2a_tasks
+						WHERE target_machine=$1 AND target_session=$2 AND state='submitted'
+						  AND COALESCE(body->>'priority', '') <> 'urgent'
+						  AND body->'events' @> '[{"kind":"message","delivery":"queued"}]'::jsonb
+						  AND NOT (body->'events' @> '[{"kind":"message","delivery":"sending"}]'::jsonb)
+						  AND NOT (body->'events' @> '[{"kind":"message","delivery":"uncertain"}]'::jsonb)
+						  AND NOT (body->'events' @> '[{"kind":"message","delivery":"delivered"}]'::jsonb)
+						  AND NOT (body ? 'launch' AND COALESCE((body->'launch'->>'pending')::boolean, false))
+						  AND NOT EXISTS (
+							SELECT 1 FROM a2a_tasks
+							WHERE target_machine=$1 AND target_session=$2
+							  AND state IN ('working','input_required','auth_required')
+						  )
+						LIMIT 1
+						FOR UPDATE
+					)`, r.TargetMachine, r.TargetSession)
+				if err != nil {
+					return err
+				}
+			}
 			var busy bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS (
 				SELECT 1 FROM a2a_tasks
 				WHERE target_machine=$1 AND target_session=$2
-				  AND state IN ('submitted','working','input_required','auth_required','queued')
+				  AND state IN ('submitted','working','input_required','auth_required')
 			)`, r.TargetMachine, r.TargetSession).Scan(&busy); err != nil {
 				return err
+			}
+			if !busy && meta.Priority != "urgent" {
+				if err := tx.QueryRow(ctx, `SELECT EXISTS (
+					SELECT 1 FROM a2a_tasks
+					WHERE target_machine=$1 AND target_session=$2 AND state='queued'
+				)`, r.TargetMachine, r.TargetSession).Scan(&busy); err != nil {
+					return err
+				}
 			}
 			if busy {
 				state = "queued"
 			}
+		}
+		var nextCheck *time.Time
+		if state != "queued" {
+			now := time.Now().UTC()
+			nextCheck = &now
+		} else if meta.Interrupt {
+			now := time.Now().UTC()
+			nextCheck = &now
+		} else if meta.QueueAlertAt != nil {
+			at := meta.QueueAlertAt.UTC()
+			nextCheck = &at
 		}
 		row, err := scanA2A(tx.QueryRow(ctx, `INSERT INTO a2a_tasks
 			(id,owner_key,request_id,context_id,target_machine,target_session,source_machine,source_session,state,body,created_at,status_at,next_check)
 			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,
 				GREATEST(clock_timestamp(), COALESCE((SELECT max(created_at) + interval '1 microsecond' FROM a2a_tasks WHERE target_machine=$5 AND target_session=$6), clock_timestamp())),
 				now(),
-				CASE WHEN $9 = 'queued' THEN NULL ELSE now() END)
+				$11)
 			ON CONFLICT (owner_key,request_id) DO NOTHING RETURNING `+a2aColumns,
-			r.ID, r.Owner, r.Request, r.Context, r.TargetMachine, r.TargetSession, r.SourceMachine, r.SourceSession, state, r.Body))
+			r.ID, r.Owner, r.Request, r.Context, r.TargetMachine, r.TargetSession, r.SourceMachine, r.SourceSession, state, r.Body, nextCheck))
 		if err != nil {
 			return err
 		}
@@ -170,7 +237,7 @@ func (d *DB) A2AUpdate(ctx context.Context, r A2ARow, statusAt time.Time, next *
 					WHERE target_machine=$1 AND target_session=$2
 					  AND state IN ('submitted','working','input_required','auth_required')
 				  )
-				ORDER BY created_at ASC, id ASC
+				ORDER BY CASE WHEN COALESCE(body->>'priority', '') = 'urgent' THEN 0 ELSE 1 END ASC, created_at ASC, id ASC
 				LIMIT 1
 				FOR UPDATE
 			)`, targetMachine, targetSession)

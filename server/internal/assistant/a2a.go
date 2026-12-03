@@ -19,21 +19,23 @@ import (
 )
 
 const (
-	a2aSubmitted = "submitted"
-	a2aWorking   = "working"
-	a2aInput     = "input_required"
-	a2aAuth      = "auth_required"
-	a2aComplete  = "completed"
-	a2aFailed    = "failed"
-	a2aCanceled  = "canceled"
-	a2aQueued    = "queued"
-	a2aSending   = "sending"
-	a2aDelivered = "delivered"
-	a2aUncertain = "uncertain"
-	a2aExpired   = "unconfirmed"
-	a2aDiscarded = "discarded"
-	a2aMaxText   = 12000
-	a2aMaxEvents = 96
+	a2aSubmitted      = "submitted"
+	a2aWorking        = "working"
+	a2aInput          = "input_required"
+	a2aAuth           = "auth_required"
+	a2aComplete       = "completed"
+	a2aFailed         = "failed"
+	a2aCanceled       = "canceled"
+	a2aQueued         = "queued"
+	a2aSending        = "sending"
+	a2aDelivered      = "delivered"
+	a2aUncertain      = "uncertain"
+	a2aExpired        = "unconfirmed"
+	a2aDiscarded      = "discarded"
+	a2aPriorityNormal = "normal"
+	a2aPriorityUrgent = "urgent"
+	a2aMaxText        = 12000
+	a2aMaxEvents      = 96
 )
 
 var (
@@ -71,26 +73,39 @@ type a2aCaller struct {
 
 type a2aEvent struct {
 	// Seq is the position in the task's append-only conversation.
-	Seq            int       `json:"seq"`
-	ID             string    `json:"message_id"`
-	Kind           string    `json:"kind"`
-	Text           string    `json:"text,omitempty"`
-	State          string    `json:"state,omitempty"`
-	At             time.Time `json:"at"`
-	Delivery       string    `json:"delivery,omitempty"`
-	Attempted      time.Time `json:"attempted,omitzero"`
-	WaitingSince   time.Time `json:"waiting_since,omitzero"`
-	DeliveryReason string    `json:"delivery_reason,omitempty"`
+	Seq              int       `json:"seq"`
+	ID               string    `json:"message_id"`
+	Kind             string    `json:"kind"`
+	Text             string    `json:"text,omitempty"`
+	State            string    `json:"state,omitempty"`
+	At               time.Time `json:"at"`
+	Delivery         string    `json:"delivery,omitempty"`
+	Attempted        time.Time `json:"attempted,omitzero"`
+	WaitingSince     time.Time `json:"waiting_since,omitzero"`
+	DeliveryReason   string    `json:"delivery_reason,omitempty"`
+	QueueAlertSentAt time.Time `json:"queue_alert_sent_at,omitzero"`
+	InterruptedAt    time.Time `json:"interrupted_at,omitzero"`
+	QueueTimeout     bool      `json:"queue_timeout,omitempty"`
 }
 
 type a2aBody struct {
-	Wake         bool       `json:"wake"`
-	Events       []a2aEvent `json:"events"`
-	Launch       *a2aLaunch `json:"launch,omitempty"`
-	Disconnected bool       `json:"disconnected,omitempty"`
-	TargetClosed bool       `json:"target_closed,omitempty"`
-	Hop          int        `json:"hop,omitempty"`
-	HopAnswer    bool       `json:"hop_answer,omitempty"`
+	Wake            bool       `json:"wake"`
+	Events          []a2aEvent `json:"events"`
+	Launch          *a2aLaunch `json:"launch,omitempty"`
+	Disconnected    bool       `json:"disconnected,omitempty"`
+	TargetClosed    bool       `json:"target_closed,omitempty"`
+	Hop             int        `json:"hop,omitempty"`
+	HopAnswer       bool       `json:"hop_answer,omitempty"`
+	Priority        string     `json:"priority,omitempty"`
+	OwnerAuthorized bool       `json:"owner_authorized,omitempty"`
+	Interrupt       bool       `json:"interrupt,omitempty"`
+	QueueAlertAt    *time.Time `json:"queue_alert_at,omitempty"`
+}
+
+type a2aSendOptions struct {
+	Priority        string
+	OwnerAuthorized bool
+	Interrupt       bool
 }
 
 type a2aLaunch struct {
@@ -423,6 +438,18 @@ func (s *Service) a2aSave(ctx context.Context, st a2aStore, t *a2aTask) error {
 	if t.State != a2aQueued && (!a2aTerminal(t.State) || slices.ContainsFunc(t.Events, a2aActiveDelivery)) {
 		now := time.Now().Add(time.Second)
 		next = &now
+	} else if t.State == a2aQueued {
+		switch {
+		case t.Interrupt:
+			now := time.Now().Add(time.Second)
+			next = &now
+		case slices.ContainsFunc(t.Events, a2aActiveSenderNotice):
+			now := time.Now().Add(time.Second)
+			next = &now
+		case t.QueueAlertAt != nil:
+			at := t.QueueAlertAt.UTC()
+			next = &at
+		}
 	}
 	status := t.Created
 	for i := len(t.Events) - 1; i >= 0; i-- {
@@ -449,9 +476,78 @@ func a2aActiveDelivery(e a2aEvent) bool {
 	return e.Delivery == a2aQueued || e.Delivery == a2aSending || e.Delivery == a2aUncertain
 }
 
-func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, to a2aRef, id, contextID, text string, wake bool, launch *a2aLaunch) (*a2aTask, error) {
+func a2aActiveSenderNotice(e a2aEvent) bool {
+	return e.Kind != "message" && a2aActiveDelivery(e)
+}
+
+func parseA2APriority(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", a2aPriorityNormal:
+		return "", nil
+	case a2aPriorityUrgent, "p0":
+		return a2aPriorityUrgent, nil
+	default:
+		return "", fmt.Errorf("%w: priority must be normal, urgent, or p0", errA2AInvalid)
+	}
+}
+
+func (s *Service) a2aCallerOwnerAuthorized(ctx context.Context, c a2aCaller) bool {
+	if strings.HasPrefix(c.Owner, "device:") {
+		return true
+	}
+	if c.Ref.Session == "" {
+		return false
+	}
+	main := s.settings(ctx).Main
+	return main != "" && c.Ref.Session == main
+}
+
+func (s *Service) resolveA2ASendOptions(ctx context.Context, cfg assistantwire.A2AConfig, c a2aCaller, launch *a2aLaunch, raw a2aSendOptions) (a2aSendOptions, error) {
+	priority, err := parseA2APriority(raw.Priority)
+	if err != nil {
+		return a2aSendOptions{}, err
+	}
+	ownerAuth := raw.OwnerAuthorized
+	if ownerAuth {
+		if !s.a2aCallerOwnerAuthorized(ctx, c) {
+			return a2aSendOptions{}, fmt.Errorf("%w: owner_authorized is only permitted from an owner device or the main conversation", errA2AInvalid)
+		}
+		if priority == "" {
+			priority = a2aPriorityUrgent
+		}
+	}
+	if raw.Interrupt {
+		if launch != nil {
+			return a2aSendOptions{}, fmt.Errorf("%w: interrupt is only supported when messaging an existing session", errA2AInvalid)
+		}
+		if priority != a2aPriorityUrgent {
+			return a2aSendOptions{}, fmt.Errorf("%w: interrupt requires priority urgent/p0 or owner_authorized", errA2AInvalid)
+		}
+	}
+	effectiveInterrupt := raw.Interrupt && cfg.UrgentInterruptEnabled()
+	effectivePriority := ""
+	if priority == a2aPriorityUrgent && (cfg.PriorityQueueEnabled() || effectiveInterrupt) {
+		effectivePriority = a2aPriorityUrgent
+	}
+	effectiveOwnerAuth := ownerAuth && (effectivePriority == a2aPriorityUrgent || effectiveInterrupt)
+	return a2aSendOptions{
+		Priority:        effectivePriority,
+		OwnerAuthorized: effectiveOwnerAuth,
+		Interrupt:       effectiveInterrupt,
+	}, nil
+}
+
+func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, to a2aRef, id, contextID, text string, wake bool, launch *a2aLaunch, extra ...a2aSendOptions) (*a2aTask, error) {
 	if !a2aValidID(id) || !a2aValidText(text) || contextID != "" && !a2aValidID(contextID) {
 		return nil, errA2AInvalid
+	}
+	var rawOpts a2aSendOptions
+	if len(extra) > 0 {
+		rawOpts = extra[0]
+	}
+	opts, err := s.resolveA2ASendOptions(ctx, cfg, c, launch, rawOpts)
+	if err != nil {
+		return nil, err
 	}
 	if launch != nil {
 		if c.Ref.Session == "" || to.Session != "" || contextID != "" {
@@ -472,7 +568,7 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 		// Check for an idempotent retry BEFORE validating current launch toggle or caller permission,
 		// so a caller recovering from a lost launch reply is never blocked by later policy/mode changes.
 		if old, err := decodeA2A(st.A2ARequest(ctx, c.Owner, id)); old != nil || err != nil {
-			return a2aCheckRetry(old, err, to, contextID, text, wake, launch)
+			return a2aCheckRetry(old, err, to, contextID, text, wake, launch, opts)
 		}
 		if !cfg.LaunchAllowed() {
 			return nil, fmt.Errorf("%w: starting new A2A subagent sessions is disabled by configuration", errA2AUnavailable)
@@ -498,7 +594,7 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 		return nil, errA2AUnavailable
 	}
 	if old, err := decodeA2A(st.A2ARequest(ctx, c.Owner, id)); old != nil || err != nil {
-		return a2aCheckRetry(old, err, to, contextID, text, wake, launch)
+		return a2aCheckRetry(old, err, to, contextID, text, wake, launch, opts)
 	}
 	var targetSess proto.Session
 	if launch == nil {
@@ -531,6 +627,7 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 	var disconnected bool
 	var hop int
 	var hopAnswer bool
+	var queueAlertAt *time.Time
 	if launch == nil {
 		now := s.a2aWakes.clock()
 		var err error
@@ -539,20 +636,25 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 		}
 		probe := a2aTask{
 			A2ARow:  db.A2ARow{Owner: c.Owner, TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
-			a2aBody: a2aBody{Wake: wake},
+			a2aBody: a2aBody{Wake: wake, Priority: opts.Priority, OwnerAuthorized: opts.OwnerAuthorized, Interrupt: opts.Interrupt},
 		}
 		initialReason, disconnected, err = s.a2aPlanDelivery(ctx, &probe, targetSess, now)
 		if err != nil {
 			return nil, err
 		}
+		if alertAfter := cfg.QueueAlertAfter(); alertAfter > 0 {
+			at := now.Add(alertAfter).UTC()
+			queueAlertAt = &at
+		}
 	}
 	t := a2aTask{A2ARow: db.A2ARow{ID: randomHex(16), Owner: c.Owner, Request: id, Context: contextID,
 		TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
-		a2aBody: a2aBody{Wake: wake, Launch: launch, Disconnected: disconnected, Hop: hop, HopAnswer: hopAnswer}}
+		a2aBody: a2aBody{Wake: wake, Launch: launch, Disconnected: disconnected, Hop: hop, HopAnswer: hopAnswer,
+			Priority: opts.Priority, OwnerAuthorized: opts.OwnerAuthorized, Interrupt: opts.Interrupt, QueueAlertAt: queueAlertAt}}
 	t.append(a2aEvent{ID: id, Kind: "message", Text: text, State: a2aSubmitted, Delivery: a2aQueued, DeliveryReason: initialReason})
 	t.Body, _ = json.Marshal(t.a2aBody)
 	created, err := decodeA2A(st.A2ACreate(ctx, t.A2ARow))
-	out, err := a2aCheckRetry(created, err, to, contextID, text, wake, launch)
+	out, err := a2aCheckRetry(created, err, to, contextID, text, wake, launch, opts)
 	if err == nil && out != nil {
 		if out.Launch != nil {
 			s.recordA2ASubagent(out)
@@ -617,12 +719,16 @@ func (s *Service) a2aLaunchPermissionMode(ctx context.Context, caller a2aRef, re
 	return requested, nil
 }
 
-func a2aCheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wake bool, launch *a2aLaunch) (*a2aTask, error) {
+func a2aCheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wake bool, launch *a2aLaunch, extra ...a2aSendOptions) (*a2aTask, error) {
 	if err != nil {
 		return nil, err
 	}
 	if t == nil || len(t.Events) == 0 {
 		return nil, errA2ANotFound
+	}
+	var opts a2aSendOptions
+	if len(extra) > 0 {
+		opts = extra[0]
 	}
 	targetMatches := t.target() == to && t.Launch == nil && launch == nil
 	textMatches := t.Events[0].Text == text
@@ -634,7 +740,8 @@ func a2aCheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wak
 			textMatches = t.Launch.PromptHash == launch.PromptHash
 		}
 	}
-	if !targetMatches || contextID != "" && t.Context != contextID || !textMatches || t.Wake != wake {
+	if !targetMatches || contextID != "" && t.Context != contextID || !textMatches || t.Wake != wake ||
+		t.Priority != opts.Priority || t.Interrupt != opts.Interrupt || t.OwnerAuthorized != opts.OwnerAuthorized {
 		return nil, errA2ADuplicate
 	}
 	return t, nil

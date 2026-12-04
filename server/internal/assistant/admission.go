@@ -53,6 +53,10 @@ const (
 	admissionDirectionCap   = 0
 	admissionMinMemoryBytes = int64(2) * 1024 * 1024 * 1024        // 2 GiB
 	admissionHubMinMemory   = int64(2.5 * float64(1024*1024*1024)) // 2.5 GiB
+	// admissionDarwinMinMemoryBytes replaces the hard load1 gate on macOS (darwin): macOS vm.loadavg counts
+	// background-priority threads queued on efficiency cores alongside indexing and sleep/wake bursts, so load1
+	// frequently spikes while memory headroom remains healthy.
+	admissionDarwinMinMemoryBytes = int64(4) * 1024 * 1024 * 1024 // 4 GiB
 	// recommendMinMemoryBytes is the healthy-candidate available memory floor (4 GiB) for automatic selection
 	// when the effective admission floor is lower.
 	recommendMinMemoryBytes = int64(4) * 1024 * 1024 * 1024 // 4 GiB
@@ -73,7 +77,9 @@ const (
 type AdmissionSettings struct {
 	// Enabled nil means on. Set it false to switch the whole gate off without redeploying.
 	Enabled *bool `json:"enabled,omitempty"`
-	// LoadPerCore refuses when load1 exceeds cores times this (4 by default).
+	// LoadPerCore refuses non-darwin computers when load1 exceeds cores times this (4 by default).
+	// macOS (darwin) skips the hard load gate and relies on available memory (4 GiB default), the macOS swap budget,
+	// and working sessions while keeping load1 as a tie-breaker in automatic machine selection.
 	LoadPerCore *float64 `json:"load_per_core,omitempty"`
 	// MaxSwapPercent refuses when swap usage reaches this percent (80 by default) while less than a quarter of memory
 	// is available. Fixed-swap systems compare swap_used against swap_total; macOS compares swap_used against 40% of
@@ -87,8 +93,9 @@ type AdmissionSettings struct {
 	DirectionCap            *int           `json:"direction_cap,omitempty"`
 	DirectionCapByDirection map[string]int `json:"direction_cap_by_direction,omitempty"`
 	DirectionCapByProject   map[string]int `json:"direction_cap_by_project,omitempty"`
-	// Generic machine lines. MaxClaudeProcs bounds sessions working a turn at once on one computer (the fleet's working
-	// count); only a computer without a fleet snapshot falls back to its OS claude process count.
+	// Generic machine lines. MinMemoryBytes defaults to 2 GiB (4 GiB on darwin). MaxClaudeProcs bounds sessions
+	// working a turn at once on one computer (the fleet's working count); only a computer without a fleet snapshot
+	// falls back to its OS claude process count.
 	MinMemoryBytes *int64 `json:"min_memory_bytes,omitempty"`
 	MaxClaudeProcs *int   `json:"max_claude_procs,omitempty"`
 	// HubMachine* override the generic lines for the hub's own computer.
@@ -257,13 +264,34 @@ func percentOr(v *float64, def float64) float64 {
 	return def
 }
 
+func (s *Service) machineOS(machineID string) string {
+	if s.devs == nil {
+		return ""
+	}
+	m, _, _ := s.devs.MachineResources(machineID)
+	return machinePlatformOS(m)
+}
+
 // limitsFor resolves the lines for machineID and the starting task's direction and project.
 func (s *Service) limitsFor(ctx context.Context, machineID, direction, project string, cfg AdmissionSettings) admissionLimits {
+	return s.limitsForOS(ctx, machineID, s.machineOS(machineID), direction, project, cfg)
+}
+
+func (s *Service) limitsForOS(ctx context.Context, machineID, osName, direction, project string, cfg AdmissionSettings) admissionLimits {
 	hubMachine := s.settings(ctx).MachineID
-	minMemory := positiveOr64(cfg.MinMemoryBytes, admissionMinMemoryBytes)
+	isDarwin := osName == "darwin"
+	defaultMinMemory := admissionMinMemoryBytes
+	if isDarwin {
+		defaultMinMemory = admissionDarwinMinMemoryBytes
+	}
+	minMemory := positiveOr64(cfg.MinMemoryBytes, defaultMinMemory)
 	maxProcs := positiveOrInt(cfg.MaxClaudeProcs, admissionMaxClaudeProcs)
 	if machineID == hubMachine {
-		minMemory = positiveOr64(cfg.HubMinMemoryBytes, admissionHubMinMemory)
+		hubDefaultMinMemory := admissionHubMinMemory
+		if isDarwin && hubDefaultMinMemory < admissionDarwinMinMemoryBytes {
+			hubDefaultMinMemory = admissionDarwinMinMemoryBytes
+		}
+		minMemory = positiveOr64(cfg.HubMinMemoryBytes, hubDefaultMinMemory)
 		maxProcs = positiveOrInt(cfg.HubMaxClaudeProcs, admissionHubMaxClaudeProcs)
 	}
 	if over, ok := cfg.Machines[machineID]; ok {
@@ -441,7 +469,10 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 		hit(admissionMessage("assistant-tasks.admission_procs", i18n.Args{
 			"count": *facts.claudeProcs + claims, "limit": lim.maxProcs}))
 	}
-	if facts.load1 != nil && *facts.load1 > float64(facts.cores)*lim.loadPerCore {
+	// macOS (darwin) vm.loadavg inflates under background QoS / E-core queuing, indexing, and sleep/wake bursts even
+	// while memory headroom is ample, so darwin skips the hard load gate and relies on the 4 GiB memory floor,
+	// macOS swap budget, and working-session lines instead (load1 stays a tie-breaker in ranking).
+	if facts.os != "darwin" && facts.load1 != nil && *facts.load1 > float64(facts.cores)*lim.loadPerCore {
 		hit(admissionMessage("assistant-tasks.admission_load", i18n.Args{
 			"load": fmt.Sprintf("%.1f", *facts.load1), "cores": facts.cores, "multiplier": lim.loadPerCore}))
 	}
@@ -542,7 +573,7 @@ func (s *Service) rankedAdmissionMachines(ctx context.Context, except string, su
 			p.violation(d.ID, why)
 			continue
 		}
-		lim := s.limitsFor(ctx, d.ID, "", "", cfg)
+		lim := s.limitsForOS(ctx, d.ID, facts.os, "", "", cfg)
 		if !s.hasExplicitRecommendMinMemory(ctx, d.ID, cfg) && lim.minMemory < recommendMinMemoryBytes {
 			lim.minMemory = recommendMinMemoryBytes
 		}

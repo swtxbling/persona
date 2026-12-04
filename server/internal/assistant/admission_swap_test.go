@@ -202,6 +202,12 @@ func TestAdmissionSwapDarwinAllowed(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			s, _, d := admissionHub(t)
 			healthyIdle(d)
+			// Isolate the swap check on 16 GiB samples whose free RAM (< 1/4 of 16 GiB = 4 GiB) is below darwin's
+			// default 4 GiB memory floor.
+			if c.memTotal-c.memUsed < admissionDarwinMinMemoryBytes {
+				twoGiB := 2 * gib
+				s.admission.cached.MinMemoryBytes = &twoGiB
+			}
 			swapSampleOS(d, c.osName, c.memTotal, c.memUsed, c.swapUsed, c.swapTotal)
 			task := admissionPlanTask("busy", machineFixed)
 			if _, err := s.admitTaskStart(context.Background(), task); err != nil {
@@ -230,11 +236,15 @@ func TestAdmissionSwapDarwinDenied(t *testing.T) {
 		// 36 GiB Mac heavily swapping right after macOS expands swapTotal to 16 GiB (only 75% of swapTotal, yet 33% of RAM).
 		{"36 GiB Mac heavy swap despite fresh swapfile headroom", 36 * gib, 30 * gib, 12 * gib, 16 * gib, false},
 		// Fallback to Machine.OS when System.OS is empty.
-		{"Machine.OS darwin fallback", 16 * gib, 13 * gib, 58 * gib / 10, 6 * gib, true},
+		{"Machine.OS darwin fallback", 36 * gib, 30 * gib, 12 * gib, 16 * gib, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f, d := admissionHub(t)
 			healthyIdle(d)
+			if c.memTotal-c.memUsed < admissionDarwinMinMemoryBytes {
+				twoGiB := 2 * gib
+				s.admission.cached.MinMemoryBytes = &twoGiB
+			}
 			if c.useMachineOSFallback {
 				swapSampleOS(d, "", c.memTotal, c.memUsed, c.swapUsed, c.swapTotal)
 				d.machines["busy"].OS = "darwin"
@@ -323,14 +333,22 @@ func TestAdmissionSwapDarwinSetting(t *testing.T) {
 			s, _, d := admissionHub(t)
 			healthyIdle(d)
 			pinAdmission(t, s, c.setting)
-			memUsed := c.memTotal - 3*gib
+			memFree := 6 * gib
+			if c.memTotal <= 16*gib {
+				// On a 16 GiB Mac, available memory must be under 4 GiB (total/4) to activate the swap line;
+				// lower min_memory_bytes explicitly to isolate max_swap_percent from darwin's 4 GiB default floor.
+				memFree = 3 * gib
+				twoGiB := 2 * gib
+				s.admission.cached.MinMemoryBytes = &twoGiB
+			}
+			memUsed := c.memTotal - memFree
 			swapSampleOS(d, "darwin", c.memTotal, memUsed, c.swapUsed, c.swapUsed+gib)
 			_, err := s.admitTaskStart(context.Background(), admissionPlanTask("busy", machineFixed))
 			if c.refused != (err != nil) {
 				t.Fatalf("refused=%v, want %v (err %v)", err != nil, c.refused, err)
 			}
 			if err != nil {
-				want := swapMemoryRefusal(s, c.swapUsed, c.memTotal, 3*gib, c.maxSwap)
+				want := swapMemoryRefusal(s, c.swapUsed, c.memTotal, memFree, c.maxSwap)
 				if !strings.Contains(err.Error(), want) {
 					t.Fatalf("want macOS swap refusal %q, got %v", want, err)
 				}

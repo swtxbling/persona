@@ -833,7 +833,8 @@ func (s *Service) allOwnSettings() []ownSetting {
 			get: s.getModelTiers,
 			set: s.setModelTiers},
 		{Setting: Setting{Key: admissionSettingsKey, Title: "Execution Agent admission gate", Actions: getSet,
-			About: "the lines an execution Agent's start is checked against on every computer: enabled, load_per_core, min_memory_bytes, " +
+			About: "the lines an execution Agent's start is checked against on every computer: enabled, load_per_core (non-darwin; " +
+				"darwin skips the hard load gate and defaults to 4 GiB free memory), min_memory_bytes, " +
 				"max_claude_procs, max_swap_percent (and the hub machine's own hub_* lines, per-machine overrides), and the per-direction cap. " +
 				"direction_cap_by_direction keys are a supervisor conversation id or a direction's displayed name and win over " +
 				"direction_cap_by_project, which wins over direction_cap. The global direction_cap defaults to 0 (unlimited); " +

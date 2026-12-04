@@ -293,11 +293,15 @@ bind to the requested computer. They take no admission claim. Assistant conversa
 Available memory (total minus used), load1 and core count come from the retained node sample. The concurrency line
 counts working sessions in the latest fleet snapshot on every platform, including a snapshot with zero working sessions.
 Only when the manager has no session snapshot does the node's optional `claude_procs` reading stand in.
-In-flight claims count toward concurrency. Defaults in `assistant.admission` are 2.5 GiB free on the hub computer,
-2 GiB elsewhere, 20 working sessions, load1 at most four times the core count and eight running Agents per direction.
-A direction override takes precedence over a project override. A retained computer with missing or stale metrics
-(older than 30 seconds), unknown cores or ambiguous memory fails admission. Missing optional load or process readings
-skip their respective lines. A computer outside the resource layer skips machine checks.
+In-flight claims count toward concurrency. Defaults in `assistant.admission` are 2.5 GiB free memory on the hub
+computer, 2 GiB elsewhere, 20 working sessions, load1 at most four times the core count and eight running Agents per
+direction. On macOS (`darwin`), `vm.loadavg` routinely inflates under background-priority QoS queues, indexing and
+sleep/wake bursts even while memory headroom is healthy (`docs/server/machines.md`, "What load counts"), so `darwin`
+skips the hard `load1` gate (keeping `load1` only as a tie-breaker in `recommendMachine`) and defaults instead to 4 GiB
+free memory alongside the macOS swap budget and working-session cap. A direction override takes precedence over a
+project override. A retained computer with missing or stale metrics (older than 30 seconds), unknown cores or ambiguous
+memory fails admission. Missing optional swap, load or process readings skip their respective lines. A computer outside
+the resource layer skips machine checks.
 
 The swap line (#16757, #18742) refuses a computer whose swap reaches `max_swap_percent` (80 by default, settable for
 every computer and in `machines.<id>`; a value outside 0–100 keeps the default) while less than a quarter of its memory
@@ -310,9 +314,9 @@ under normal pressure and can even rise when swap is freed); there, `max_swap_pe
 40% of physical memory (32% of physical memory at the default 80%, e.g. 5.1 GiB on a 16 GiB Mac or 11.5 GiB on a 36 GiB
 Mac), keeping the check monotonic in `swap_used` and responsive to global and per-machine overrides. A sample with no
 swap (none configured, or not readable) or a swap reading out of range skips the line; it never refuses. The load
-multiplier stays four for every computer: memory is the swap line's job, and a load line scaled by memory size would
-also hold back CPU-light Agents on a small computer that has room. A computer that needs a tighter load line sets
-`machines.<id>.load_per_core`.
+multiplier stays four for every non-darwin computer: memory is the swap line's job, and a load line scaled by memory
+size would also hold back CPU-light Agents on a small computer that has room. A non-darwin computer that needs a tighter
+load line sets `machines.<id>.load_per_core`.
 
 `persona_settings` changes `assistant.admission` behind an approval card. The card lists each line that changes, one per
 row, with the old value and the new one in words: what the number bounds, on which computer, direction, project or

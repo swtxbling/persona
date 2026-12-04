@@ -52,12 +52,13 @@ type placement struct {
 }
 
 type placementCandidate struct {
-	Machine     string         `json:"machine"`
-	Hits        []placementHit `json:"filters,omitempty"`
-	LoadPerCore *float64       `json:"load_per_core,omitempty"`
-	FreeBytes   *int64         `json:"free_bytes,omitempty"`
-	SlotRatio   *float64       `json:"slot_ratio,omitempty"`
-	HealthRank  *int           `json:"health_rank,omitempty"`
+	Machine       string         `json:"machine"`
+	Hits          []placementHit `json:"filters,omitempty"`
+	LoadPerCore   *float64       `json:"load_per_core,omitempty"`
+	FreeBytes     *int64         `json:"free_bytes,omitempty"`
+	DiskFreeBytes *int64         `json:"disk_free_bytes,omitempty"`
+	SlotRatio     *float64       `json:"slot_ratio,omitempty"`
+	HealthRank    *int           `json:"health_rank,omitempty"`
 }
 
 type placementHit struct {

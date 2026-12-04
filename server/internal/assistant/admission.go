@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -69,7 +71,8 @@ const (
 )
 
 // AdmissionSettings is the assistant.admission setting. Pointer fields leave the code default in place when nil.
-// Non-positive lines are invalid except DirectionCap, where zero explicitly leaves direction concurrency unlimited.
+// Non-positive lines are invalid except DirectionCap (where zero leaves direction concurrency unlimited) and
+// MinDiskFreeBytes (where zero explicitly disables the disk check).
 type AdmissionSettings struct {
 	// Enabled nil means on. Set it false to switch the whole gate off without redeploying.
 	Enabled *bool `json:"enabled,omitempty"`
@@ -91,6 +94,10 @@ type AdmissionSettings struct {
 	// count); only a computer without a fleet snapshot falls back to its OS claude process count.
 	MinMemoryBytes *int64 `json:"min_memory_bytes,omitempty"`
 	MaxClaudeProcs *int   `json:"max_claude_procs,omitempty"`
+	// MinDiskFreeBytes is an optional minimum free system-disk space (in bytes) required before a computer is eligible
+	// for admission and automatic placement. Nil or 0 (the default) disables the disk check, preserving existing
+	// default behavior.
+	MinDiskFreeBytes *int64 `json:"min_disk_free_bytes,omitempty"`
 	// HubMachine* override the generic lines for the hub's own computer.
 	HubMinMemoryBytes *int64 `json:"hub_min_memory_bytes,omitempty"`
 	HubMaxClaudeProcs *int   `json:"hub_max_claude_procs,omitempty"`
@@ -127,17 +134,20 @@ func (cfg AdmissionSettings) launcherGroup(launcher string) (LauncherGroup, bool
 	return LauncherGroup{}, false
 }
 
-// MachineAdmission is one machine's line overrides.
+// MachineAdmission is one machine's line overrides and optional dedicated-capability isolation.
 type MachineAdmission struct {
-	MinMemoryBytes *int64   `json:"min_memory_bytes,omitempty"`
-	MaxClaudeProcs *int     `json:"max_claude_procs,omitempty"`
-	LoadPerCore    *float64 `json:"load_per_core,omitempty"`
-	MaxSwapPercent *float64 `json:"max_swap_percent,omitempty"`
+	MinMemoryBytes        *int64   `json:"min_memory_bytes,omitempty"`
+	MaxClaudeProcs        *int     `json:"max_claude_procs,omitempty"`
+	LoadPerCore           *float64 `json:"load_per_core,omitempty"`
+	MaxSwapPercent        *float64 `json:"max_swap_percent,omitempty"`
+	MinDiskFreeBytes      *int64   `json:"min_disk_free_bytes,omitempty"`
+	DedicatedCapabilities []string `json:"dedicated_capabilities,omitempty"`
 }
 
 // admissionLimits is the resolved line for one start decision.
 type admissionLimits struct {
 	minMemory    int64
+	minDiskFree  int64
 	maxProcs     int
 	loadPerCore  float64
 	maxSwap      float64 // percent
@@ -257,6 +267,82 @@ func percentOr(v *float64, def float64) float64 {
 	return def
 }
 
+// cleanDedicatedCapabilities returns normalized, deduplicated, sorted capability tags for runtime matching.
+func cleanDedicatedCapabilities(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		v := strings.ToLower(strings.TrimSpace(item))
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// normalizeDedicatedCapabilities validates and normalizes dedicated_capabilities for persona_settings updates.
+func normalizeDedicatedCapabilities(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > placementMaxCapabilities {
+		return nil, fmt.Errorf("machines.dedicated_capabilities accepts at most %d items", placementMaxCapabilities)
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		v := strings.ToLower(strings.TrimSpace(item))
+		if v == "" {
+			return nil, fmt.Errorf("machines.dedicated_capabilities entries must be non-empty")
+		}
+		if utf8.RuneCountInString(v) > placementMaxTagRunes {
+			return nil, fmt.Errorf("machines.dedicated_capabilities entry exceeds %d characters", placementMaxTagRunes)
+		}
+		if seen[v] {
+			return nil, fmt.Errorf("machines.dedicated_capabilities lists %q twice", v)
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// machineAdmission resolves a computer's override entry in cfg.Machines by exact or canonical ID.
+func (s *Service) machineAdmission(cfg AdmissionSettings, machineID string) (MachineAdmission, bool) {
+	if len(cfg.Machines) == 0 || machineID == "" {
+		return MachineAdmission{}, false
+	}
+	if over, ok := cfg.Machines[machineID]; ok {
+		return over, true
+	}
+	canon := s.canonical(machineID)
+	if canon != "" && canon != machineID {
+		if over, ok := cfg.Machines[canon]; ok {
+			return over, true
+		}
+	}
+	if canon != "" {
+		keys := make([]string, 0, len(cfg.Machines))
+		for key := range cfg.Machines {
+			keys = append(keys, key)
+		}
+		slices.Sort(keys)
+		for _, key := range keys {
+			if s.canonical(key) == canon {
+				return cfg.Machines[key], true
+			}
+		}
+	}
+	return MachineAdmission{}, false
+}
+
 // limitsFor resolves the lines for machineID and the starting task's direction and project.
 func (s *Service) limitsFor(ctx context.Context, machineID, direction, project string, cfg AdmissionSettings) admissionLimits {
 	hubMachine := s.settings(ctx).MachineID
@@ -266,19 +352,24 @@ func (s *Service) limitsFor(ctx context.Context, machineID, direction, project s
 		minMemory = positiveOr64(cfg.HubMinMemoryBytes, admissionHubMinMemory)
 		maxProcs = positiveOrInt(cfg.HubMaxClaudeProcs, admissionHubMaxClaudeProcs)
 	}
-	if over, ok := cfg.Machines[machineID]; ok {
-		minMemory = positiveOr64(over.MinMemoryBytes, minMemory)
-		maxProcs = positiveOrInt(over.MaxClaudeProcs, maxProcs)
-	}
 	directionCap := s.directionCap(ctx, direction, project, cfg)
 	loadPerCore := positiveOrFloat(cfg.LoadPerCore, admissionLoadPerCore)
 	maxSwap := percentOr(cfg.MaxSwapPercent, admissionMaxSwapPercent)
-	if over, ok := cfg.Machines[machineID]; ok {
+	minDiskFree := int64(0)
+	if cfg.MinDiskFreeBytes != nil && *cfg.MinDiskFreeBytes > 0 {
+		minDiskFree = *cfg.MinDiskFreeBytes
+	}
+	if over, ok := s.machineAdmission(cfg, machineID); ok {
+		minMemory = positiveOr64(over.MinMemoryBytes, minMemory)
+		maxProcs = positiveOrInt(over.MaxClaudeProcs, maxProcs)
 		loadPerCore = positiveOrFloat(over.LoadPerCore, loadPerCore)
 		maxSwap = percentOr(over.MaxSwapPercent, maxSwap)
+		if over.MinDiskFreeBytes != nil && *over.MinDiskFreeBytes >= 0 {
+			minDiskFree = *over.MinDiskFreeBytes
+		}
 	}
-	return admissionLimits{minMemory: minMemory, maxProcs: maxProcs, loadPerCore: loadPerCore, maxSwap: maxSwap,
-		directionCap: directionCap}
+	return admissionLimits{minMemory: minMemory, minDiskFree: minDiskFree, maxProcs: maxProcs,
+		loadPerCore: loadPerCore, maxSwap: maxSwap, directionCap: directionCap}
 }
 
 // directionCap resolves one start's direction line. The count is taken per supervising conversation, so the first and
@@ -324,6 +415,9 @@ type admissionMachineFacts struct {
 	// swapUsed and swapTotal are the swap reading; swapTotal 0 means none to judge (no swap configured, a platform
 	// that cannot read it, or a reading out of range), so the swap condition is skipped
 	swapUsed, swapTotal int64
+	// diskFree nil: the node did not report a valid system-disk reading (DiskTotal <= 0, DiskUsed <= 0, or
+	// DiskUsed > DiskTotal, matching machines_list.go). Only evaluated when min_disk_free_bytes > 0 is configured.
+	diskFree *int64
 	// claudeProcs nil: the node did not report a count, so the process condition is skipped; replaced by the fleet's
 	// working-session count when a snapshot exists
 	claudeProcs *int
@@ -366,6 +460,10 @@ func (s *Service) machineFacts(machineID string) (facts admissionMachineFacts, m
 	// rather than failing admission.
 	if sample.SwapTotal > 0 && sample.SwapUsed >= 0 && sample.SwapUsed <= sample.SwapTotal {
 		facts.swapUsed, facts.swapTotal = sample.SwapUsed, sample.SwapTotal
+	}
+	if sample.DiskTotal > 0 && sample.DiskUsed > 0 && sample.DiskUsed <= sample.DiskTotal {
+		free := sample.DiskTotal - sample.DiskUsed
+		facts.diskFree = &free
 	}
 	return facts, true, nil
 }
@@ -430,6 +528,15 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 	if msg := swapViolation(facts, lim.maxSwap); msg != nil {
 		hit(msg)
 	}
+	if lim.minDiskFree > 0 {
+		if facts.diskFree == nil {
+			hit(admissionMessage("assistant-tasks.admission_disk_unknown", i18n.Args{
+				"limit": humanBytes(lim.minDiskFree)}))
+		} else if *facts.diskFree < lim.minDiskFree {
+			hit(admissionMessage("assistant-tasks.admission_disk", i18n.Args{
+				"available": humanBytes(*facts.diskFree), "limit": humanBytes(lim.minDiskFree)}))
+		}
+	}
 	// The line bounds agents actually working a turn, not OS processes: a session that finished, parks or stays idle
 	// keeps its claude process alive for hours, and counting those fills the machine while nothing runs. The fleet's
 	// last session snapshot says how many sessions are working; only when it has no snapshot for this machine (the
@@ -488,7 +595,7 @@ func (s *Service) hasExplicitRecommendMinMemory(ctx context.Context, machineID s
 	if hubMachine := s.settings(ctx).MachineID; hubMachine != "" && machineID == hubMachine {
 		return true
 	}
-	if over, ok := cfg.Machines[machineID]; ok && over.MinMemoryBytes != nil && *over.MinMemoryBytes > 0 {
+	if over, ok := s.machineAdmission(cfg, machineID); ok && over.MinMemoryBytes != nil && *over.MinMemoryBytes > 0 {
 		return true
 	}
 	return false
@@ -573,6 +680,10 @@ func (s *Service) rankedAdmissionMachines(ctx context.Context, except string, su
 		if p != nil {
 			c := p.candidate(d.ID)
 			c.LoadPerCore, c.FreeBytes, c.SlotRatio = &loadRate, &facts.available, &slotRatio
+			if facts.diskFree != nil {
+				diskFree := *facts.diskFree
+				c.DiskFreeBytes = &diskFree
+			}
 		}
 		candidates = append(candidates, candidate{d: d, ratioBucket: ratioBucket, free: facts.available, loadRate: loadRate})
 	}
@@ -670,7 +781,7 @@ func (s *Service) admissionRefused(ctx context.Context, machineID, direction str
 	recommend, recommended := "", ""
 	// Another computer frees no slot in a launcher group, so a group refusal names none.
 	if reason == nil || reason.Key != admissionGroupFullKey {
-		if alt, ok := s.recommendMachine(ctx, machineID, nil); ok {
+		if alt, ok := s.recommendMachine(ctx, machineID, s.nonDedicatedSuitable(ctx, PlanTask{})); ok {
 			recommended = alt.ID
 			if p := placementOf(ctx); p != nil {
 				p.Recommendation = alt.ID
@@ -1015,6 +1126,9 @@ func (cfg AdmissionSettings) validate() error {
 	if cfg.MinMemoryBytes != nil && *cfg.MinMemoryBytes <= 0 {
 		return bad("min_memory_bytes")
 	}
+	if cfg.MinDiskFreeBytes != nil && *cfg.MinDiskFreeBytes < 0 {
+		return fmt.Errorf("min_disk_free_bytes must be zero or a positive number when set")
+	}
 	if cfg.MaxClaudeProcs != nil && *cfg.MaxClaudeProcs <= 0 {
 		return bad("max_claude_procs")
 	}
@@ -1070,6 +1184,12 @@ func (cfg AdmissionSettings) validate() error {
 		}
 		if m.LoadPerCore != nil && *m.LoadPerCore <= 0 {
 			return bad("machines.load_per_core")
+		}
+		if m.MinDiskFreeBytes != nil && *m.MinDiskFreeBytes < 0 {
+			return fmt.Errorf("machines.min_disk_free_bytes must be zero or a positive number when set")
+		}
+		if _, err := normalizeDedicatedCapabilities(m.DedicatedCapabilities); err != nil {
+			return err
 		}
 	}
 	return nil

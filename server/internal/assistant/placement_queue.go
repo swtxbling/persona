@@ -226,10 +226,64 @@ func (s *Service) isHubDevice(ctx context.Context, d Device) bool {
 	return s.isHubMachine(ctx, d, m)
 }
 
+func (s *Service) machineDedicatedCapabilities(cfg AdmissionSettings, machineID string) []string {
+	over, ok := s.machineAdmission(cfg, machineID)
+	if !ok {
+		return nil
+	}
+	return cleanDedicatedCapabilities(over.DedicatedCapabilities)
+}
+
+func (s *Service) fleetDedicatedCapabilities(cfg AdmissionSettings) map[string]bool {
+	var all map[string]bool
+	for _, over := range cfg.Machines {
+		for _, capTag := range cleanDedicatedCapabilities(over.DedicatedCapabilities) {
+			if all == nil {
+				all = map[string]bool{}
+			}
+			all[capTag] = true
+		}
+	}
+	return all
+}
+
+func normalizedTaskCapabilities(t PlanTask) []string {
+	if t.PlacementConstraints == nil || len(t.PlacementConstraints.Capabilities) == 0 {
+		return nil
+	}
+	return cleanDedicatedCapabilities(t.PlacementConstraints.Capabilities)
+}
+
+func (s *Service) machineDedicatedViolation(cfg AdmissionSettings, t PlanTask, d Device) (hitKey string, hitArgs i18n.Args, err error) {
+	dedicated := s.machineDedicatedCapabilities(cfg, d.ID)
+	if len(dedicated) == 0 {
+		return "", nil, nil
+	}
+	for _, want := range normalizedTaskCapabilities(t) {
+		if slices.Contains(dedicated, want) {
+			return "", nil, nil
+		}
+	}
+	listed := strings.Join(dedicated, ", ")
+	return "dedicated_machine", i18n.Args{"capabilities": listed},
+		fmt.Errorf("computer %q is dedicated to capabilities [%s]", firstNonEmpty(d.Name, d.ID), listed)
+}
+
+func (s *Service) nonDedicatedSuitable(ctx context.Context, t PlanTask) func(Device) bool {
+	cfg := s.admissionSettings(ctx)
+	return func(alt Device) bool {
+		if hitKey, hitArgs, err := s.machineDedicatedViolation(cfg, t, alt); err != nil {
+			placementOf(ctx).hit(alt.ID, hitKey, hitArgs)
+			return false
+		}
+		return true
+	}
+}
+
 // machineMatchesPlacementConstraintsWith checks kernel-enforced hard placement constraints for candidate device d.
 // Unknown capability tags are passed through because custom inventory belongs to the extension layer.
 // When allowHubFallback is true, the default hub exclusion is relaxed because no online non-hub computer satisfies
-// the task's hard constraints (require_hub=true, candidate_machines, os, capabilities, and hub admission still apply).
+// the task's hard constraints (require_hub=true, candidate_machines, os, capabilities, dedicated isolation, and hub admission still apply).
 func (s *Service) machineMatchesPlacementConstraintsWith(ctx context.Context, t PlanTask, d Device, allowHubFallback bool) (hitKey string, hitArgs i18n.Args, err error) {
 	var m *proto.Machine
 	if s.devs != nil {
@@ -263,8 +317,14 @@ func (s *Service) machineMatchesPlacementConstraintsWith(ctx context.Context, t 
 		return "os_mismatch", i18n.Args{"required": c.OS, "actual": cmp.Or(osName, "unknown")},
 			fmt.Errorf("computer %q does not match required os %q", firstNonEmpty(d.Name, d.ID), c.OS)
 	}
-	if c != nil {
-		for _, capTag := range c.Capabilities {
+	cfg := s.admissionSettings(ctx)
+	if hitKey, hitArgs, err := s.machineDedicatedViolation(cfg, t, d); err != nil {
+		return hitKey, hitArgs, err
+	}
+	if taskCaps := normalizedTaskCapabilities(t); len(taskCaps) > 0 {
+		fleetDedicated := s.fleetDedicatedCapabilities(cfg)
+		machineDedicated := s.machineDedicatedCapabilities(cfg, d.ID)
+		for _, capTag := range taskCaps {
 			switch capTag {
 			case "darwin", "macos", "xcode":
 				if osName != "darwin" {
@@ -296,6 +356,10 @@ func (s *Service) machineMatchesPlacementConstraintsWith(ctx context.Context, t 
 					return "capability_mismatch", i18n.Args{"capability": capTag},
 						fmt.Errorf("computer %q lacks capability %q", firstNonEmpty(d.Name, d.ID), capTag)
 				}
+			}
+			if fleetDedicated[capTag] && !slices.Contains(machineDedicated, capTag) {
+				return "capability_mismatch", i18n.Args{"capability": capTag},
+					fmt.Errorf("computer %q lacks capability %q", firstNonEmpty(d.Name, d.ID), capTag)
 			}
 		}
 	}
@@ -427,6 +491,10 @@ func placementHitText(lang i18n.Lang, h placementHit) string {
 	case "capability_mismatch":
 		return i18n.T(lang, "assistant-tasks.placement_hit_capability_mismatch", i18n.Args{
 			"capability": placementArg(h.Args, "capability", "unknown"),
+		})
+	case "dedicated_machine":
+		return i18n.T(lang, "assistant-tasks.placement_hit_dedicated_machine", i18n.Args{
+			"capabilities": placementArg(h.Args, "capabilities", "unknown"),
 		})
 	case "assistant_workspace":
 		return i18n.T(lang, "assistant-tasks.placement_hit_assistant_workspace")

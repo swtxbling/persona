@@ -314,6 +314,23 @@ multiplier stays four for every computer: memory is the swap line's job, and a l
 also hold back CPU-light Agents on a small computer that has room. A computer that needs a tighter load line sets
 `machines.<id>.load_per_core`.
 
+The optional disk line (`min_disk_free_bytes`, off by default, settable globally and per computer in `machines.<id>`,
+where `0` explicitly turns it off) refuses a computer whose free system-disk space (`disk_total - disk_used`) is below
+the configured threshold. When the floor is enabled, a computer with missing or ambiguous disk telemetry (`disk_total <= 0`,
+`disk_used <= 0`, or `disk_used > disk_total`) also fails the line with a distinct diagnostic reason instead of being
+selected blindly; leaving `min_disk_free_bytes` unset or `0` keeps the check completely inert. Setting `enabled: false`
+switches off the admission gate lines (including `min_disk_free_bytes`).
+
+A computer can also declare `machines.<id>.dedicated_capabilities` (empty by default). Ordinary automatic placement,
+external scheduler `assign` requests, flexible reroutes, and launcher health detours skip dedicated computers with a
+diagnostic hit naming their dedicated capabilities unless the task's `placement_constraints.capabilities` explicitly
+requests a matching capability (or the planned task explicitly sets its `machine` field). Because dedicated isolation is
+a hard placement constraint, it remains enforced even when `enabled: false`. When a task requests a capability that is
+declared as dedicated in the fleet, computers that do not declare that capability are skipped rather than winning
+automatic selection. If every online non-hub computer is dedicated while the hub computer itself is general (not
+dedicated), generic tasks follow the existing hub fallback rule; if all online candidates (including the hub) are
+ineligible, no agent is started and the task remains queued.
+
 `persona_settings` changes `assistant.admission` behind an approval card. The card lists each line that changes, one per
 row, with the old value and the new one in words: what the number bounds, on which computer, direction, project or
 launcher group, and memory in binary units. A value the setting does not carry is shown as the line it falls back to,

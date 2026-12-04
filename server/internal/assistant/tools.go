@@ -1186,7 +1186,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		launcher := s.startLauncher(ctx, picked)
 		alt, note, moved := am, "", false
 		if a.Pool == "" { // a pool chose the computer among its own: the detour chooses among every computer
-			alt, note, moved = s.healthDetour(ctx, am, launcher)
+			alt, note, moved = s.healthDetour(ctx, am, launcher, s.nonDedicatedSuitable(ctx, PlanTask{}))
 		}
 		decision.Reason = note
 		if moved {

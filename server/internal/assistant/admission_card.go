@@ -142,6 +142,40 @@ func admissionSwapSide(v *float64, fallback admissionSide) admissionSide {
 
 func admissionSwapText(v float64) string { return admissionLoadText(v) + "%" }
 
+func admissionBuiltInDiskOff(l i18n.Lang) admissionSide {
+	v := admissionBuiltIn(l, i18n.T(l, "assistant-settings_tool.off"))
+	v.exact = "0 B"
+	return v
+}
+
+// admissionDiskSide is the optional free-disk floor: nil or negative keeps fallback; 0 explicitly switches it off.
+func admissionDiskSide(l i18n.Lang, v *int64, fallback admissionSide) admissionSide {
+	if v == nil || *v < 0 {
+		return fallback
+	}
+	if *v == 0 {
+		side := admissionOwn(i18n.T(l, "assistant-settings_tool.off"))
+		side.exact = "0 B"
+		return side
+	}
+	return admissionOwnBytes(*v)
+}
+
+func admissionDedicatedSide(l i18n.Lang, raw []string) admissionSide {
+	none := admissionAbsent(i18n.T(l, "assistant-settings_tool.none"))
+	if len(raw) == 0 {
+		return none
+	}
+	shown, written := make([]string, 0, len(raw)), make([]string, 0, len(raw))
+	for _, capTag := range raw {
+		shown = append(shown, oneLine(capTag))
+		written = append(written, strconv.Quote(capTag))
+	}
+	side := admissionOwn(strings.Join(shown, ", "))
+	side.exact = strings.Join(written, ", ")
+	return side
+}
+
 // admissionName is a name from the setting as one row's label: on one line, so a line break inside a computer,
 // direction, project, group or launcher name cannot start a row of its own on the card.
 func admissionName(name string) i18n.Verbatim { return i18n.Verbatim(oneLine(name)) }
@@ -149,7 +183,7 @@ func admissionName(name string) i18n.Verbatim { return i18n.Verbatim(oneLine(nam
 // admissionLines are the resolved lines of one setting that do not depend on a name.
 type admissionLines struct {
 	gate, load, direction  admissionSide
-	swap                   admissionSide
+	swap, disk             admissionSide
 	memory, working        admissionSide
 	hubMemory, hubWorking  admissionSide
 	machines               map[string]MachineAdmission
@@ -169,6 +203,7 @@ func resolveAdmissionLines(l i18n.Lang, cfg AdmissionSettings, hubMachine string
 		gate:        builtIn(i18n.T(l, "assistant-settings_tool.on")),
 		load:        admissionLoadSide(cfg.LoadPerCore, builtIn(admissionLoadText(admissionLoadPerCore))),
 		swap:        admissionSwapSide(cfg.MaxSwapPercent, builtIn(admissionSwapText(admissionMaxSwapPercent))),
+		disk:        admissionDiskSide(l, cfg.MinDiskFreeBytes, admissionBuiltInDiskOff(l)),
 		direction:   admissionCountSide(cfg.DirectionCap, directionDefault),
 		memory:      admissionBytesSide(cfg.MinMemoryBytes, admissionBuiltInBytes(l, admissionMinMemoryBytes)),
 		working:     admissionCountSide(cfg.MaxClaudeProcs, builtIn(strconv.Itoa(admissionMaxClaudeProcs))),
@@ -193,10 +228,10 @@ func resolveAdmissionLines(l i18n.Lang, cfg AdmissionSettings, hubMachine string
 	return v
 }
 
-// machine is one computer's four lines. A line its entry does not set follows limitsFor: the hub's computer takes the
-// hub lines for memory and working Agents, every other computer the general ones, and load and swap are general
-// everywhere.
-func (v admissionLines) machine(id string) (memory, working, load, swap admissionSide) {
+// machine is one computer's lines. A line its entry does not set follows limitsFor: the hub's computer takes the
+// hub lines for memory and working Agents, every other computer the general ones, and load, swap and disk are general
+// everywhere; dedicated capabilities have no global fallback.
+func (v admissionLines) machine(id string) (memory, working, load, swap, disk, dedicated admissionSide) {
 	over := v.machines[id]
 	memoryFrom, workingFrom := v.memory.asGeneral(v.lang), v.working.asGeneral(v.lang)
 	if id == v.hubMachine && id != "" {
@@ -204,7 +239,9 @@ func (v admissionLines) machine(id string) (memory, working, load, swap admissio
 	}
 	return admissionBytesSide(over.MinMemoryBytes, memoryFrom), admissionCountSide(over.MaxClaudeProcs, workingFrom),
 		admissionLoadSide(over.LoadPerCore, v.load.asGeneral(v.lang)),
-		admissionSwapSide(over.MaxSwapPercent, v.swap.asGeneral(v.lang))
+		admissionSwapSide(over.MaxSwapPercent, v.swap.asGeneral(v.lang)),
+		admissionDiskSide(v.lang, over.MinDiskFreeBytes, v.disk.asGeneral(v.lang)),
+		admissionDedicatedSide(v.lang, over.DedicatedCapabilities)
 }
 
 // projectCap is one project's own cap. A project the setting does not name takes the cap for every direction.
@@ -273,18 +310,21 @@ func admissionChangeCard(l i18n.Lang, before, after AdmissionSettings, hubMachin
 	line(i18n.T(l, "assistant-settings_tool.admission_gate"), was.gate, now.gate)
 	line(i18n.T(l, "assistant-settings_tool.admission_load"), was.load, now.load)
 	line(i18n.T(l, "assistant-settings_tool.admission_swap"), was.swap, now.swap)
+	line(i18n.T(l, "assistant-settings_tool.admission_disk"), was.disk, now.disk)
 	line(i18n.T(l, "assistant-settings_tool.admission_memory"), was.memory, now.memory)
 	line(i18n.T(l, "assistant-settings_tool.admission_working"), was.working, now.working)
 	line(i18n.T(l, "assistant-settings_tool.admission_hub_memory"), was.hubMemory, now.hubMemory)
 	line(i18n.T(l, "assistant-settings_tool.admission_hub_working"), was.hubWorking, now.hubWorking)
 	for _, id := range both(slices.Collect(maps.Keys(was.machines)), slices.Collect(maps.Keys(now.machines))) {
-		wasMemory, wasWorking, wasLoad, wasSwap := was.machine(id)
-		nowMemory, nowWorking, nowLoad, nowSwap := now.machine(id)
+		wasMemory, wasWorking, wasLoad, wasSwap, wasDisk, wasDedicated := was.machine(id)
+		nowMemory, nowWorking, nowLoad, nowSwap, nowDisk, nowDedicated := now.machine(id)
 		machine := i18n.Args{"machine": admissionName(id)}
 		line(i18n.T(l, "assistant-settings_tool.admission_machine_memory", machine), wasMemory, nowMemory)
 		line(i18n.T(l, "assistant-settings_tool.admission_machine_working", machine), wasWorking, nowWorking)
 		line(i18n.T(l, "assistant-settings_tool.admission_machine_load", machine), wasLoad, nowLoad)
 		line(i18n.T(l, "assistant-settings_tool.admission_machine_swap", machine), wasSwap, nowSwap)
+		line(i18n.T(l, "assistant-settings_tool.admission_machine_disk", machine), wasDisk, nowDisk)
+		line(i18n.T(l, "assistant-settings_tool.admission_machine_dedicated", machine), wasDedicated, nowDedicated)
 	}
 	line(i18n.T(l, "assistant-settings_tool.admission_direction"), was.direction, now.direction)
 	for _, key := range both(slices.Collect(maps.Keys(was.byDirection)), slices.Collect(maps.Keys(now.byDirection))) {

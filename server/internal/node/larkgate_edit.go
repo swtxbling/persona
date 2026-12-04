@@ -319,18 +319,12 @@ func (n *Node) grantEditedWithRewrite(cfg proto.AssistantLark, session string, c
 	if c.Gate < 0 || c.Gate >= len(cfg.Gates) || cfg.Gates[c.Gate].Auth == nil {
 		return fmt.Errorf("the edited command has no authenticated gate")
 	}
-	var body any
-	dec := json.NewDecoder(strings.NewReader(c.Body))
-	dec.UseNumber()
-	if err := dec.Decode(&body); err != nil {
-		return err
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return fmt.Errorf("unexpected trailing JSON in body")
+	body, ok := decodeGateJSON([]byte(c.Body))
+	if !ok {
+		return fmt.Errorf("invalid JSON in edited body")
 	}
 	g := gateGrant{command: cfg.Gates[c.Gate].Command, method: strings.ToUpper(c.Method), path: c.Path, query: gateQueryKey(c.Query), account: c.Account,
-		body: body, bodyBound: true, bodyUseNumber: true, rewriteBody: bytes.Clone(rewriteBody), until: time.Now().Add(gateGrantFor), session: session, through: through}
+		body: body, bodyBound: true, rewriteBody: bytes.Clone(rewriteBody), until: time.Now().Add(gateGrantFor), session: session, through: through}
 	p := n.gates()
 	p.mu.Lock()
 	defer p.mu.Unlock()

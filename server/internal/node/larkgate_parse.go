@@ -435,6 +435,7 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 				executableEnv = executableEnv || larkExecutableAssignment(word, remote, extraPATH)
 			}
 		}
+		preUnwrapCount := len(words)
 		// zsh's `=cmd` expansion names the command it runs (`=sh` is `sh`, `=env` is `env`, `=ex` is the gate):
 		// unwrapCommand, shellScriptIndex, gateOf and isLarkCLI must all read the resolved name, not its `=` spelling,
 		// or a shell, wrapper or gate behind it stays ordinary and its carried write reaches the gate without a card.
@@ -523,7 +524,8 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 				v.unread = append(v.unread, gate)
 				continue
 			}
-			c, deny, ok := parseGateCall(g, words[1:], vars, env, cwd)
+			argDynamic := gateCallArgExpansions(s.Text, preUnwrapCount, len(words)-1)
+			c, deny, ok := parseGateCallWithExpansion(g, words[1:], argDynamic, vars, env, cwd)
 			if deny != "" {
 				v.deny = deny
 				return v
@@ -1229,7 +1231,7 @@ func splitGateArgumentsForGate(cmd string) bool {
 	return splitGateArgumentsMode(cmd, true)
 }
 
-func splitGateArgumentsMode(cmd string, unmatchedReadQuery bool) bool {
+func stripLeadingFlowKeywords(cmd string) string {
 	cmd = strings.TrimSpace(cmd)
 	for {
 		stripped := false
@@ -1243,6 +1245,72 @@ func splitGateArgumentsMode(cmd string, unmatchedReadQuery bool) bool {
 			break
 		}
 	}
+	return cmd
+}
+
+// wordHasShellExpansion reports whether the shell evaluates any expansion in word at runtime.
+// Single-quoted strings ('...') and escaped literal '$' in double quotes ("\$100") are pure literals.
+func wordHasShellExpansion(word *syntax.Word) bool {
+	if word == nil {
+		return false
+	}
+	found := false
+	syntax.Walk(word, func(node syntax.Node) bool {
+		if found {
+			return false
+		}
+		switch n := node.(type) {
+		case nil, *syntax.Word, *syntax.Lit:
+			return true
+		case *syntax.SglQuoted:
+			if n.Dollar {
+				found = true
+			}
+			return false
+		case *syntax.DblQuoted:
+			if n.Dollar {
+				found = true
+				return false
+			}
+			return true
+		default:
+			found = true
+			return false
+		}
+	})
+	return found
+}
+
+// gateCallArgExpansions parses a single gated command segment and returns, for each trailing gate argument
+// aligned with words[1:] (after stripping assignments, wrappers and optional sh/bash), whether the shell
+// evaluates an expansion in that word at runtime. Returns nil (fail-closed: all static) when the segment
+// cannot be aligned cleanly with the call's argument count.
+func gateCallArgExpansions(cmd string, callArgCount, gateArgCount int) []bool {
+	if gateArgCount <= 0 || callArgCount < gateArgCount {
+		return nil
+	}
+	tree, err := syntax.NewParser().Parse(strings.NewReader(stripLeadingFlowKeywords(cmd)), "")
+	if err != nil || len(tree.Stmts) != 1 {
+		return nil
+	}
+	call, ok := tree.Stmts[0].Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) != callArgCount {
+		return nil
+	}
+	offset := callArgCount - gateArgCount
+	out := make([]bool, gateArgCount)
+	for i := 0; i < gateArgCount; i++ {
+		out[i] = wordHasShellExpansion(call.Args[offset+i])
+	}
+	return out
+}
+
+func argDynamicAt(argDynamic []bool, index int) bool {
+	return index >= 0 && index < len(argDynamic) && argDynamic[index]
+}
+
+func splitGateArgumentsMode(cmd string, unmatchedReadQuery bool) bool {
+	cmd = stripLeadingFlowKeywords(cmd)
 	tree, err := syntax.NewParser().Parse(strings.NewReader(cmd), "")
 	if err != nil {
 		return true
@@ -1326,6 +1394,10 @@ func expandKnownVars(s string, vars map[string]string) string {
 
 // parseGateCall reads `METHOD PATH [BODY] [curl flags]` after a gated command.
 func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, env []string, cwd string) (larkCall, string, bool) {
+	return parseGateCallWithExpansion(g, args, nil, vars, env, cwd)
+}
+
+func parseGateCallWithExpansion(g proto.CommandGate, args []string, argDynamic []bool, vars map[string]string, env []string, cwd string) (larkCall, string, bool) {
 	expand := func(s string) (string, bool) {
 		if !strings.Contains(s, "$") {
 			return s, true
@@ -1362,14 +1434,16 @@ func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 	accountHeader := gateAgentAccountHeader(g)
 	accountHeaderValue := ""
 	rest := args[2:]
+	restOffset := 2
 	if len(rest) > 0 && (strings.HasPrefix(rest[0], "{") || strings.HasPrefix(rest[0], "[")) {
-		c.Body, rest, hasData = rest[0], rest[1:], true
+		c.Body, c.bodyDynamic, rest, restOffset, hasData = rest[0], argDynamicAt(argDynamic, restOffset), rest[1:], restOffset+1, true
 	} else if len(rest) > 0 && strings.HasPrefix(rest[0], "@") {
-		c.Body, c.fileBody, c.relFile, rest = readBodyFile(rest[0][1:], cwd), true, !filepath.IsAbs(rest[0][1:]), rest[1:]
+		c.Body, c.fileBody, c.relFile, c.bodyDynamic, rest, restOffset = readBodyFile(rest[0][1:], cwd), true, !filepath.IsAbs(rest[0][1:]), argDynamicAt(argDynamic, restOffset), rest[1:], restOffset+1
 		hasData = true
 	}
 	for i := 0; i < len(rest); i++ {
 		f := rest[i]
+		valIdx := restOffset + i
 		switch f {
 		case "-v", "--verbose", "--trace", "--trace-ascii", "--trace-time", "-K", "--config", "--libcurl", "-w", "--write-out", "-D", "--dump-header":
 			return larkCall{}, "不要给 " + g.Command + " 加会打印请求头（含凭据）或改写请求的 curl 参数（" + f + "）。", false
@@ -1388,6 +1462,7 @@ func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 			}
 			i++
 			val = rest[i]
+			valIdx = restOffset + i
 		}
 		switch name {
 		case "-X", "--request":
@@ -1475,6 +1550,7 @@ func parseGateCall(g proto.CommandGate, args []string, vars map[string]string, e
 			}
 			if c.Body == "" {
 				c.Body = val
+				c.bodyDynamic = argDynamicAt(argDynamic, valIdx)
 			}
 		}
 	}

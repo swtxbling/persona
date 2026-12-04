@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math/big"
 	"mime"
 	"net"
 	"net/http"
@@ -17,8 +18,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,6 +58,9 @@ const (
 	gateGrantFor = 10 * time.Minute
 	// gateBodyMax: the most of a JSON body read to match it to the rules and to what was confirmed.
 	gateBodyMax = 4 << 20
+	// gateJSONExpDigitsMax: maximum significant decimal digits allowed in a scientific-notation exponent
+	// during JSON number canonicalization, preventing superlinear big.Int parsing inside gateProxy.take.
+	gateJSONExpDigitsMax = 64
 	// gateGrantsMax: grants kept at most (the oldest go first).
 	gateGrantsMax = 256
 	// gateTextMost: the most of a write's words (characters) told to the manager for the ledger.
@@ -115,9 +119,8 @@ type gateKey struct {
 type gateGrant struct {
 	command, method, path, query string
 	account                      string
-	body                         any    // the JSON body confirmed, when bodyBound (nil there is JSON null)
-	bodyBound                    bool   // false: any body (not JSON, cut short, an upload, $… in it)
-	bodyUseNumber                bool   // an edited grant compares JSON numbers without float64 rounding
+	body                         any    // the JSON body confirmed (decoded with UseNumber), when bodyBound (nil there is JSON null)
+	bodyBound                    bool   // false: any body (not JSON, cut short, an upload, or a shell-expanded body argument)
 	rewriteBody                  []byte // when set, proxy forwards these JSON bytes instead of the matched original body
 	until                        time.Time
 	// session is the conversation larkCheck decided for, and through how it let the call through: what the ledger says
@@ -551,10 +554,10 @@ func gateAgentRequestAccount(g proto.CommandGate, r *http.Request) string {
 func (p *gateProxy) grant(command, session string, c larkCall, through proto.LarkLetThrough) {
 	g := gateGrant{command: command, method: strings.ToUpper(c.Method), path: c.Path, query: gateQueryKey(c.Query), account: c.Account, until: time.Now().Add(gateGrantFor),
 		session: session, through: through}
-	// $ in it: the shell fills it in when the command runs, so the body sent is not the one on the card.
-	if !strings.Contains(c.Body, "$") {
-		var v any
-		if json.Unmarshal([]byte(c.Body), &v) == nil {
+	// Only an actual shell expansion in the body argument leaves the body unbound; a literal '$' in a static JSON body
+	// stays bound and numbers are decoded with UseNumber so large integers above 2^53 never collide.
+	if !c.bodyDynamic {
+		if v, ok := decodeGateJSON([]byte(c.Body)); ok {
 			g.body, g.bodyBound = v, true
 		}
 	}
@@ -565,6 +568,192 @@ func (p *gateProxy) grant(command, session string, c larkCall, through proto.Lar
 	if len(p.grants) > gateGrantsMax {
 		p.grants = p.grants[len(p.grants)-gateGrantsMax:]
 	}
+}
+
+// decodeGateJSON decodes a single valid JSON value with numbers preserved as json.Number.
+func decodeGateJSON(raw []byte) (any, bool) {
+	if !json.Valid(raw) {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return v, true
+}
+
+// gateJSONEqual compares two JSON values decoded with UseNumber: object keys are order-independent,
+// array order is significant, types must match, and numbers are compared by exact decimal value.
+func gateJSONEqual(a, b any) bool {
+	switch x := a.(type) {
+	case nil:
+		return b == nil
+	case bool:
+		y, ok := b.(bool)
+		return ok && x == y
+	case string:
+		y, ok := b.(string)
+		return ok && x == y
+	case json.Number:
+		y, ok := b.(json.Number)
+		return ok && gateJSONNumberEqual(x, y)
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !gateJSONEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		y, ok := b.(map[string]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, vx := range x {
+			vy, has := y[k]
+			if !has || !gateJSONEqual(vx, vy) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func gateJSONNumberEqual(x, y json.Number) bool {
+	if x == y {
+		return true
+	}
+	cx, ok1 := canonicalJSONNumber(string(x))
+	cy, ok2 := canonicalJSONNumber(string(y))
+	return ok1 && ok2 && cx == cy
+}
+
+// canonicalJSONNumber normalizes a valid RFC 8259 JSON number into a unique decimal scientific form
+// (sign + significant digits without leading/trailing zeros + normalized base-10 exponent, or "0" for zero).
+// Exponents with more than gateJSONExpDigitsMax significant decimal digits are rejected (fail-closed)
+// so canonicalization stays bounded without float64 rounding, big.Rat blowup, or superlinear big.Int parsing.
+func canonicalJSONNumber(s string) (string, bool) {
+	if s == "" {
+		return "", false
+	}
+	neg := false
+	if s[0] == '-' {
+		neg = true
+		s = s[1:]
+		if s == "" {
+			return "", false
+		}
+	}
+	mantissa, expPart := s, ""
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		mantissa, expPart = s[:i], s[i+1:]
+		if mantissa == "" || expPart == "" {
+			return "", false
+		}
+	}
+	intPart, fracPart := mantissa, ""
+	if i := strings.IndexByte(mantissa, '.'); i >= 0 {
+		intPart, fracPart = mantissa[:i], mantissa[i+1:]
+		if intPart == "" || fracPart == "" {
+			return "", false
+		}
+	}
+	if !allASCIIDigits(intPart) || (fracPart != "" && !allASCIIDigits(fracPart)) {
+		return "", false
+	}
+	if len(intPart) > 1 && intPart[0] == '0' {
+		return "", false
+	}
+	expNeg := false
+	if expPart != "" {
+		if expPart[0] == '+' || expPart[0] == '-' {
+			expNeg = expPart[0] == '-'
+			expPart = expPart[1:]
+		}
+		if expPart == "" || !allASCIIDigits(expPart) {
+			return "", false
+		}
+	}
+	digits := intPart + fracPart
+	firstNZ := -1
+	for i := 0; i < len(digits); i++ {
+		if digits[i] != '0' {
+			firstNZ = i
+			break
+		}
+	}
+	if firstNZ < 0 {
+		return "0", true
+	}
+	lastNZ := len(digits) - 1
+	for lastNZ > firstNZ && digits[lastNZ] == '0' {
+		lastNZ--
+	}
+	sig := digits[firstNZ : lastNZ+1]
+	shift := int64(len(intPart) - 1 - firstNZ)
+
+	var expStr string
+	if expPart == "" {
+		expStr = strconv.FormatInt(shift, 10)
+	} else {
+		trimmedExp := strings.TrimLeft(expPart, "0")
+		if trimmedExp == "" {
+			expStr = strconv.FormatInt(shift, 10)
+		} else if len(trimmedExp) <= 17 {
+			e, err := strconv.ParseInt(trimmedExp, 10, 64)
+			if err != nil {
+				return "", false
+			}
+			if expNeg {
+				e = -e
+			}
+			expStr = strconv.FormatInt(e+shift, 10)
+		} else if len(trimmedExp) <= gateJSONExpDigitsMax {
+			var bigExp big.Int
+			if _, ok := bigExp.SetString(trimmedExp, 10); !ok {
+				return "", false
+			}
+			if expNeg {
+				bigExp.Neg(&bigExp)
+			}
+			bigExp.Add(&bigExp, big.NewInt(shift))
+			expStr = bigExp.String()
+		} else {
+			return "", false
+		}
+	}
+	var b strings.Builder
+	b.Grow(len(sig) + len(expStr) + 2)
+	if neg {
+		b.WriteByte('-')
+	}
+	b.WriteString(sig)
+	b.WriteByte('e')
+	b.WriteString(expStr)
+	return b.String(), true
+}
+
+func allASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // gateQueryKey binds a grant to the confirmed query's semantics. Distinct keys may be reordered, and equivalent
@@ -584,9 +773,10 @@ func gateQueryKey(raw string) string {
 // for no conversation, nor any when it has none. It returns the grant.
 func (p *gateProxy) take(k gateKey, method, path, query, account string, body []byte, isJSON bool) (gateGrant, bool) {
 	var sent any
-	parsed := isJSON && json.Unmarshal(body, &sent) == nil
-	var sentNumbers any
-	numbersParsed, numbersTried := false, false
+	parsed := false
+	if isJSON {
+		sent, parsed = decodeGateJSON(body)
+	}
 	query = gateQueryKey(query)
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -601,21 +791,7 @@ func (p *gateProxy) take(k gateKey, method, path, query, account string, body []
 		if g.session != "" && k.session != "" && g.session != k.session {
 			continue
 		}
-		candidate, candidateParsed := sent, parsed
-		if g.bodyUseNumber {
-			if !numbersTried {
-				numbersTried = true
-				dec := json.NewDecoder(bytes.NewReader(body))
-				dec.UseNumber()
-				numbersParsed = isJSON && dec.Decode(&sentNumbers) == nil
-				if numbersParsed {
-					var extra any
-					numbersParsed = dec.Decode(&extra) == io.EOF
-				}
-			}
-			candidate, candidateParsed = sentNumbers, numbersParsed
-		}
-		if g.bodyBound && (!candidateParsed || !reflect.DeepEqual(g.body, candidate)) {
+		if g.bodyBound && (!parsed || !gateJSONEqual(g.body, sent)) {
 			continue
 		}
 		p.grants = slices.Delete(p.grants, i, i+1)

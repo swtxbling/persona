@@ -29,6 +29,7 @@
 | [automatic-memory-organization](#automatic-memory-organization) | `P2` | `feature` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [agent-communication-grants](#agent-communication-grants) | `P1` | `api-migration` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [assistant-view-v15](#assistant-view-v15) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
+| [assistant-view-v16-charts](#assistant-view-v16-charts) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `gap` |
 | [labeled-task-deliverables](#labeled-task-deliverables) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [settings-v2](#settings-v2) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [tasks-kernel](#tasks-kernel) | `P1` | `api-migration` | `shipped` | `shipped` | `experiment` | `shipped` | `experiment` |
@@ -272,6 +273,26 @@
 6. **Evidence**:
    - Issues: [#24593](https://github.com/nwverse/persona/issues/24593)
    - Paths: `schema/extension/view.schema.json`, `sdk/go/wire/contextview.go`, `server/internal/extension/ui_v15.go`, `docs/assistant/assistant-views.md`
+
+### assistant-view-v16-charts
+
+**Title:** UI v16 chart reference lines, mixed kinds, dual axes and missing points · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Draw reference lines and bands, per-series bar, line or area kinds, a right value axis with its own unit, and gaps at missing points.
+   - Advertise UI v16 when the renderer supports those fields.
+2. **Impact**: Health answers show a goal or a normal range, compare two measures on one chart, and leave days without a reading as gaps instead of zeros.
+3. **Rollout**: Optional View fields. The hub fits charts for clients below v16 by dropping missing labels and splitting mixed or dual-axis charts.
+4. **Client status**:
+   - **Server** (`shipped`): Validates the v16 chart fields, fills the value of a missing point, and fits extension views for older clients.
+   - **Web** (`gap`): Receives fitted charts until the renderer advertises UI v16.
+   - **iOS** (`gap`): Receives fitted charts until the renderer advertises UI v16.
+   - **Android** (`gap`): Receives fitted charts until the renderer advertises UI v16.
+   - **Harmony** (`gap`): Receives fitted charts until the renderer advertises UI v16.
+5. **Exit bar**: Each renderer draws the optional chart fields and verifies the fallback with older hubs before advertising UI v16.
+6. **Evidence**:
+   - Issues: [#30085](https://github.com/nwverse/persona/issues/30085)
+   - Paths: `schema/extension/view.schema.json`, `sdk/go/wire/viewcheck16.go`, `server/internal/extension/ui_v16.go`, `docs/protocol/rolling-upgrade-compatibility.md`
 
 ### labeled-task-deliverables
 

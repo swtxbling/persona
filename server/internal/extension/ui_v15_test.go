@@ -41,9 +41,6 @@ func decodeVersionedView(t *testing.T, raw string) View {
 }
 
 func TestUIVersion15Fit(t *testing.T) {
-	if UIVersion != 15 {
-		t.Fatalf("UIVersion = %d, want 15", UIVersion)
-	}
 	slot, _ := Slot("nav_page")
 	for _, tt := range []struct {
 		name    string

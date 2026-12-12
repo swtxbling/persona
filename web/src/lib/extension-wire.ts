@@ -2558,6 +2558,48 @@ export type ChartKind = "bar" | "line" | "area" | "candlestick" | "donut" | "pie
 export const CHART_KINDS = ["bar", "line", "area", "candlestick", "donut", "pie"] as const;
 
 /**
+ * A series' own kind in a bar, line or area chart (UI version 16).
+ */
+export type ChartSeriesKind = "bar" | "line" | "area";
+export const CHART_SERIES_KINDS: readonly ChartSeriesKind[] = ["bar", "line", "area"];
+
+/** A ChartSeriesKind this app does not know, kept as it came. */
+export interface UnknownChartSeriesKind {
+  unknown: string;
+}
+
+/** A raw ChartSeriesKind: one this app knows, or UnknownChartSeriesKind with the raw value. */
+export function parseChartSeriesKind(raw: string): ChartSeriesKind | UnknownChartSeriesKind {
+  const known = CHART_SERIES_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownChartSeriesKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A chart's value axis (UI version 16): left (the default) or right.
+ */
+export type ChartAxis = "left" | "right";
+export const CHART_AXISES: readonly ChartAxis[] = ["left", "right"];
+
+/** A ChartAxis this app does not know, kept as it came. */
+export interface UnknownChartAxis {
+  unknown: string;
+}
+
+/** A raw ChartAxis: one this app knows, or UnknownChartAxis with the raw value. */
+export function parseChartAxis(raw: string): ChartAxis | UnknownChartAxis {
+  const known = CHART_AXISES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownChartAxis = { unknown: raw };
+  return unknown;
+}
+
+/**
  * A candlestick's rising candle: green (the default) or red, as the market writes it; the falling one is the other.
  */
 export type CandleRising = "green" | "red" | (string & {});
@@ -2873,6 +2915,14 @@ export interface ChartComponent {
   center?: string;
   /** candlestick: the color of a rising candle. */
   rising?: CandleRising;
+  /** bar, line and area: dashed target or reference lines across the plot. */
+  reference_lines?: ChartReferenceLine[];
+  /** bar, line and area: shaded ranges (a normal range) under the data. */
+  reference_bands?: ChartReferenceBand[];
+  /**
+   * The unit of the right axis, when a series is on it; unit is the left axis's. Series on one axis share its unit.
+   */
+  right_unit?: string;
 }
 
 /**
@@ -4095,6 +4145,32 @@ export interface ChartSeries {
   tone?: Tone;
   points: ChartPoint[];
   color?: Color;
+  /** bar, line and area charts: this series' own kind; the chart's kind when left out. */
+  kind?: ChartSeriesKind;
+  /** bar, line and area charts: the value axis of this series; left when left out. */
+  axis?: ChartAxis;
+}
+
+/**
+ * A dashed line at a value on one axis (UI version 16): a goal, a limit.
+ */
+export interface ChartReferenceLine {
+  value: number;
+  label?: string;
+  tone?: Tone;
+  axis?: ChartAxis;
+}
+
+/**
+ * A shaded range from one value to a higher one on one axis (UI version 16): a normal range. It does not stretch the
+ * axis.
+ */
+export interface ChartReferenceBand {
+  from: number;
+  to: number;
+  label?: string;
+  tone?: Tone;
+  axis?: ChartAxis;
 }
 
 /**
@@ -4109,6 +4185,8 @@ export interface ChartPoint {
   low?: number;
   close?: number;
   volume?: number;
+  /** No reading at this label (UI version 16): a gap, not a zero. value is then 0 and not drawn. */
+  missing?: boolean;
 }
 
 export interface Stat {

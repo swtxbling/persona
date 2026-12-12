@@ -78,6 +78,9 @@ func fit(v *View, slot UISlot, uiVersion int, unsupported []string, native bool,
 			return dropped, err
 		}
 	}
+	if native || uiVersion < 16 {
+		downgrade16(v, l)
+	}
 	if native || uiVersion < 15 {
 		downgrade15(v)
 	}

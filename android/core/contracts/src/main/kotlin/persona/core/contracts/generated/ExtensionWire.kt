@@ -3521,6 +3521,86 @@ object ExtensionChartKind {
 }
 
 /**
+ * A series' own kind in a bar, line or area chart (UI version 16). A value this app does not know decodes to Unknown
+ * with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionChartSeriesKindSerializer::class)
+sealed interface ExtensionChartSeriesKind {
+    val raw: String
+
+    data object Bar : ExtensionChartSeriesKind { override val raw: String = "bar" }
+    data object Line : ExtensionChartSeriesKind { override val raw: String = "line" }
+    data object Area : ExtensionChartSeriesKind { override val raw: String = "area" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionChartSeriesKind
+
+    companion object {
+        val ALL: List<ExtensionChartSeriesKind> = listOf(ExtensionChartSeriesKind.Bar, ExtensionChartSeriesKind.Line, ExtensionChartSeriesKind.Area)
+
+        fun of(raw: String): ExtensionChartSeriesKind = when (raw) {
+            "bar" -> ExtensionChartSeriesKind.Bar
+            "line" -> ExtensionChartSeriesKind.Line
+            "area" -> ExtensionChartSeriesKind.Area
+            else -> ExtensionChartSeriesKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionChartSeriesKindSerializer : KSerializer<ExtensionChartSeriesKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionChartSeriesKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionChartSeriesKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionChartSeriesKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionChartSeriesKind) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * A chart's value axis (UI version 16): left (the default) or right. A value this app does not know decodes to
+ * Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionChartAxisSerializer::class)
+sealed interface ExtensionChartAxis {
+    val raw: String
+
+    data object Left : ExtensionChartAxis { override val raw: String = "left" }
+    data object Right : ExtensionChartAxis { override val raw: String = "right" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionChartAxis
+
+    companion object {
+        val ALL: List<ExtensionChartAxis> = listOf(ExtensionChartAxis.Left, ExtensionChartAxis.Right)
+
+        fun of(raw: String): ExtensionChartAxis = when (raw) {
+            "left" -> ExtensionChartAxis.Left
+            "right" -> ExtensionChartAxis.Right
+            else -> ExtensionChartAxis.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionChartAxisSerializer : KSerializer<ExtensionChartAxis> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionChartAxis", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionChartAxis {
+        val raw = decoder.decodeString()
+        val value = ExtensionChartAxis.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionChartAxis) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
  * A candlestick's rising candle: green (the default) or red, as the market writes it; the falling one is the other.
  */
 object ExtensionCandleRising {
@@ -4093,6 +4173,18 @@ data class ExtensionChartComponent(
      * candlestick: the color of a rising candle.
      */
     val rising: String? = null,
+    /**
+     * bar, line and area: dashed target or reference lines across the plot.
+     */
+    @SerialName("reference_lines") val referenceLines: List<ExtensionChartReferenceLine>? = null,
+    /**
+     * bar, line and area: shaded ranges (a normal range) under the data.
+     */
+    @SerialName("reference_bands") val referenceBands: List<ExtensionChartReferenceBand>? = null,
+    /**
+     * The unit of the right axis, when a series is on it; unit is the left axis's. Series on one axis share its unit.
+     */
+    @SerialName("right_unit") val rightUnit: String? = null,
 ) : ExtensionComponent
 
 /**
@@ -5717,6 +5809,38 @@ data class ExtensionChartSeries(
     val tone: String? = null,
     val points: List<ExtensionChartPoint> = emptyList(),
     val color: String? = null,
+    /**
+     * bar, line and area charts: this series' own kind; the chart's kind when left out.
+     */
+    val kind: ExtensionChartSeriesKind? = null,
+    /**
+     * bar, line and area charts: the value axis of this series; left when left out.
+     */
+    val axis: ExtensionChartAxis? = null,
+)
+
+/**
+ * A dashed line at a value on one axis (UI version 16): a goal, a limit.
+ */
+@Serializable
+data class ExtensionChartReferenceLine(
+    val value: Double = 0.0,
+    val label: String? = null,
+    val tone: String? = null,
+    val axis: ExtensionChartAxis? = null,
+)
+
+/**
+ * A shaded range from one value to a higher one on one axis (UI version 16): a normal range. It does not stretch the
+ * axis.
+ */
+@Serializable
+data class ExtensionChartReferenceBand(
+    val from: Double = 0.0,
+    val to: Double = 0.0,
+    val label: String? = null,
+    val tone: String? = null,
+    val axis: ExtensionChartAxis? = null,
 )
 
 /**
@@ -5732,6 +5856,10 @@ data class ExtensionChartPoint(
     val low: Double? = null,
     val close: Double? = null,
     val volume: Double? = null,
+    /**
+     * No reading at this label (UI version 16): a gap, not a zero. value is then 0 and not drawn.
+     */
+    val missing: Boolean? = null,
 )
 
 @Serializable

@@ -31,6 +31,7 @@ func ParseAssistantView(raw json.RawMessage) (*View, error) {
 	if err := checkAssistantJSONDepth(raw); err != nil {
 		return nil, err
 	}
+	raw = NormalizeChartPointsJSON(raw)
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return nil, fmt.Errorf("view: %w", err)

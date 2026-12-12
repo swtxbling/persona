@@ -749,6 +749,20 @@ client's `context.ui_version`, with version 1 assumed if omitted.
 An earlier manager may reject a decision attachment with new fields or a graph. Use ordinary question text and options
 as the portable source of the decision. See [UI v15 visibility, graphs, and tables](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables).
 
+### UI v16 charts (#30085)
+
+The View schema adds optional chart fields: `reference_lines`, `reference_bands` and `right_unit` on a chart, `kind` and
+`axis` on a series, and `missing` on a point. A point's `value` stays a required number; a missing point carries 0,
+and the hub fills that 0 in when a producer leaves the value out. The UI version still comes from the client's
+`context.ui_version`, with version 1 assumed if omitted.
+
+| Pair | What happens |
+| --- | --- |
+| Client advertising 16, v16 hub | Extension views carry the new chart fields after validation. |
+| Client advertising up to 15, v16 hub | Extension fitting removes the new fields. It leaves out, in every series, the labels where any series has a missing point, and turns a chart with no label left into a text item. A chart with mixed series kinds or a right-axis series becomes one chart per (axis, kind) group: left before right, each axis in the order of its first series, the right charts in `right_unit`, keys suffixed `#1`, `#2`. Earlier fallbacks still apply, such as an area drawn as a line below 6. |
+| Client advertising 16, hub up to 15 | The hub negotiates to its own supported version. Its schema refuses a view that carries the new fields, so producers write them only for a v16 hub. |
+| Native stream protocol 1 | The stream input keeps its narrower chart vocabulary and rejects the new fields. Fitting applies the older-client chart fallback regardless of the client's UI version. |
+
 ### A live card pinned to the top of its conversation (#23000)
 
 `pin` is a new optional field of the live-card envelope (`AssistantView`, `schema/extension/view.schema.json`), a closed

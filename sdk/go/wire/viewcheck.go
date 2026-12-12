@@ -99,6 +99,7 @@ func DecodeCheckedStreamViewJSON(raw []byte) (View, error) {
 }
 
 func decodeCheckedView(raw []byte, hubNames bool) (View, error) {
+	raw = NormalizeChartPointsJSON(raw)
 	if err := ValidateJSON("View", raw); err != nil {
 		return View{}, err
 	}
@@ -366,7 +367,10 @@ func checkChart(e Component) error {
 			}
 		}
 	}
-	return checkChartV6(e)
+	if err := checkChartV6(e); err != nil {
+		return err
+	}
+	return checkChartV16(&e)
 }
 
 func checkStats(stats []Stat) error {

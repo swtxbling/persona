@@ -354,6 +354,39 @@ items:
         - sdk/go/wire/contextview.go
         - server/internal/extension/ui_v15.go
         - docs/assistant/assistant-views.md
+  - id: assistant-view-v16-charts
+    title: UI v16 chart reference lines, mixed kinds, dual axes and missing points
+    priority: P2
+    kind: feature
+    client_changes:
+      - Draw reference lines and bands, per-series bar, line or area kinds, a right value axis with its own unit, and gaps at missing points.
+      - Advertise UI v16 when the renderer supports those fields.
+    impact: Health answers show a goal or a normal range, compare two measures on one chart, and leave days without a reading as gaps instead of zeros.
+    rollout: Optional View fields. The hub fits charts for clients below v16 by dropping missing labels and splitting mixed or dual-axis charts.
+    clients:
+      server:
+        status: shipped
+        note: Validates the v16 chart fields, fills the value of a missing point, and fits extension views for older clients.
+      web:
+        status: gap
+        note: Receives fitted charts until the renderer advertises UI v16.
+      ios:
+        status: gap
+        note: Receives fitted charts until the renderer advertises UI v16.
+      android:
+        status: gap
+        note: Receives fitted charts until the renderer advertises UI v16.
+      harmony:
+        status: gap
+        note: Receives fitted charts until the renderer advertises UI v16.
+    exit_bar: Each renderer draws the optional chart fields and verifies the fallback with older hubs before advertising UI v16.
+    evidence:
+      issues: [30085]
+      paths:
+        - schema/extension/view.schema.json
+        - sdk/go/wire/viewcheck16.go
+        - server/internal/extension/ui_v16.go
+        - docs/protocol/rolling-upgrade-compatibility.md
   - id: labeled-task-deliverables
     title: Multiple labeled links on task conclusion and decision cards
     priority: P1

@@ -2508,6 +2508,49 @@ const (
 // ChartKinds are the values of ChartKind, in order.
 var ChartKinds = []string{"bar", "line", "area", "candlestick", "donut", "pie"}
 
+// ChartSeriesKind: A series' own kind in a bar, line or area chart (UI version 16).
+// A value this side does not know keeps its raw string and is not Valid.
+type ChartSeriesKind string
+
+const (
+	ChartSeriesKindBar  ChartSeriesKind = "bar"
+	ChartSeriesKindLine ChartSeriesKind = "line"
+	ChartSeriesKindArea ChartSeriesKind = "area"
+)
+
+// ChartSeriesKinds are the values of ChartSeriesKind, in order.
+var ChartSeriesKinds = []ChartSeriesKind{ChartSeriesKindBar, ChartSeriesKindLine, ChartSeriesKindArea}
+
+// Valid reports whether v is one of ChartSeriesKinds.
+func (v ChartSeriesKind) Valid() bool {
+	switch v {
+	case ChartSeriesKindBar, ChartSeriesKindLine, ChartSeriesKindArea:
+		return true
+	}
+	return false
+}
+
+// ChartAxis: A chart's value axis (UI version 16): left (the default) or right.
+// A value this side does not know keeps its raw string and is not Valid.
+type ChartAxis string
+
+const (
+	ChartAxisLeft  ChartAxis = "left"
+	ChartAxisRight ChartAxis = "right"
+)
+
+// ChartAxises are the values of ChartAxis, in order.
+var ChartAxises = []ChartAxis{ChartAxisLeft, ChartAxisRight}
+
+// Valid reports whether v is one of ChartAxises.
+func (v ChartAxis) Valid() bool {
+	switch v {
+	case ChartAxisLeft, ChartAxisRight:
+		return true
+	}
+	return false
+}
+
 // CandleRising: A candlestick's rising candle: green (the default) or red, as the market writes it; the falling one
 // is the other.
 const (
@@ -2791,11 +2834,17 @@ type Component struct {
 	// donut: the words in the hole (a total).
 	Center string `json:"center,omitempty"`
 	// candlestick: the color of a rising candle.
-	Rising  string        `json:"rising,omitempty"`
-	Stats   []Stat        `json:"stats,omitempty"`
-	Columns []TableColumn `json:"columns,omitempty"`
-	Rows    [][]string    `json:"rows,omitempty"`
-	Caption string        `json:"caption,omitempty"`
+	Rising string `json:"rising,omitempty"`
+	// bar, line and area: dashed target or reference lines across the plot.
+	ReferenceLines []ChartReferenceLine `json:"reference_lines,omitempty"`
+	// bar, line and area: shaded ranges (a normal range) under the data.
+	ReferenceBands []ChartReferenceBand `json:"reference_bands,omitempty"`
+	// The unit of the right axis, when a series is on it; unit is the left axis's. Series on one axis share its unit.
+	RightUnit string        `json:"right_unit,omitempty"`
+	Stats     []Stat        `json:"stats,omitempty"`
+	Columns   []TableColumn `json:"columns,omitempty"`
+	Rows      [][]string    `json:"rows,omitempty"`
+	Caption   string        `json:"caption,omitempty"`
 	// Whether the person can sort rows by a column locally.
 	Sortable bool `json:"sortable,omitempty"`
 	// Optional styles tied to the original row and column indexes.
@@ -4000,6 +4049,28 @@ type ChartSeries struct {
 	Tone   string       `json:"tone,omitempty"`
 	Points []ChartPoint `json:"points"`
 	Color  string       `json:"color,omitempty"`
+	// bar, line and area charts: this series' own kind; the chart's kind when left out.
+	Kind ChartSeriesKind `json:"kind,omitempty"`
+	// bar, line and area charts: the value axis of this series; left when left out.
+	Axis ChartAxis `json:"axis,omitempty"`
+}
+
+// ChartReferenceLine: A dashed line at a value on one axis (UI version 16): a goal, a limit.
+type ChartReferenceLine struct {
+	Value float64   `json:"value"`
+	Label string    `json:"label,omitempty"`
+	Tone  string    `json:"tone,omitempty"`
+	Axis  ChartAxis `json:"axis,omitempty"`
+}
+
+// ChartReferenceBand: A shaded range from one value to a higher one on one axis (UI version 16): a normal range. It
+// does not stretch the axis.
+type ChartReferenceBand struct {
+	From  float64   `json:"from"`
+	To    float64   `json:"to"`
+	Label string    `json:"label,omitempty"`
+	Tone  string    `json:"tone,omitempty"`
+	Axis  ChartAxis `json:"axis,omitempty"`
 }
 
 // ChartPoint: A value at a label (a day, a model); display is how to write it ("¥1.20"), else the app writes value
@@ -4013,6 +4084,8 @@ type ChartPoint struct {
 	Low     *float64 `json:"low,omitempty"`
 	Close   *float64 `json:"close,omitempty"`
 	Volume  *float64 `json:"volume,omitempty"`
+	// No reading at this label (UI version 16): a gap, not a zero. value is then 0 and not drawn.
+	Missing bool `json:"missing,omitempty"`
 }
 
 type Stat struct {
@@ -13422,6 +13495,8 @@ var newDef = map[string]func() any{
 	"Badge":                           func() any { return new(Badge) },
 	"Choice":                          func() any { return new(Choice) },
 	"ChartSeries":                     func() any { return new(ChartSeries) },
+	"ChartReferenceLine":              func() any { return new(ChartReferenceLine) },
+	"ChartReferenceBand":              func() any { return new(ChartReferenceBand) },
 	"ChartPoint":                      func() any { return new(ChartPoint) },
 	"Stat":                            func() any { return new(Stat) },
 	"ActionResult":                    func() any { return new(ActionResult) },

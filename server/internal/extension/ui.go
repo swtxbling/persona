@@ -146,9 +146,10 @@ var UIIcons = wire.NavIcons
 // graph (#9727); 11 a scene (#12544); 12 a map (#14730); 13 a code's navigate, go to definition; 14 reactive
 // DataModel, $expr bindings, Action.set, display_mode, and cell_strip / matrix_grid / diagram / formula / control_bar
 // primitives; 15 conditional visibility, graph edge labels and tones, graph steps, and sortable tables with sparse
-// cell styles. An app says which it draws (context.ui_version, 1 when it says nothing); the hub leaves out of a View
+// cell styles; 16 a chart's reference lines and bands, a series' own kind and axis, the right axis's unit and missing
+// points (#30085). An app says which it draws (context.ui_version, 1 when it says nothing); the hub leaves out of a View
 // what the app does not know, or draws it with what it knows (Fit).
-const UIVersion = 15
+const UIVersion = 16
 
 // PageSlot says whether placement is the extension's own page: extension_page, or plugin_page as it was called.
 func PageSlot(placement string) bool {

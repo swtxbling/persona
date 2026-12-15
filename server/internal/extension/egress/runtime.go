@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sync"
 	"time"
@@ -232,6 +233,77 @@ func (p *Proxy) runtimeDial(ctx context.Context, host, port string, configured b
 	c, err := dialRace(ctx, ips, port, p.dialAttemptFor(up))
 	if err != nil {
 		return nil, fmt.Errorf("egress dial failed: %w", err)
+	}
+	return c, nil
+}
+
+// ErrBrokerAddressRefused reports that a host credential HTTP broker target
+// resolved to a protected, private, self-service, or otherwise disallowed IP.
+var ErrBrokerAddressRefused = errors.New("egress: broker target address refused")
+
+// CheckBrokerIP validates that ip is a public global unicast address eligible
+// for host-managed credential HTTP brokering. Loopback, link-local, metadata,
+// unspecified, multicast, broadcast, RFC 1918 private, RFC 4193 ULA, CGNAT,
+// benchmark, and reserved addresses are refused fail-closed.
+func CheckBrokerIP(ip net.IP) error {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return ErrBrokerAddressRefused
+	}
+	addr = addr.Unmap()
+	stdIP := net.IP(addr.AsSlice())
+	if Unreachable(stdIP) || addr.IsPrivate() || !addr.IsGlobalUnicast() {
+		return ErrBrokerAddressRefused
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		// Refuse shared carrier-grade NAT, benchmark testing, and reserved class-E blocks.
+		if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) ||
+			(b[0] == 198 && (b[1] == 18 || b[1] == 19)) ||
+			b[0] >= 240 {
+			return ErrBrokerAddressRefused
+		}
+	}
+	return nil
+}
+
+// DialPinned resolves host once, checks every returned IP against broker
+// address protections and self-service ports, and dials only the checked
+// numeric addresses (including through an upstream CONNECT proxy).
+// Ordinary egress proxy behavior is unchanged.
+func (p *Proxy) DialPinned(ctx context.Context, host, port string) (net.Conn, error) {
+	if host == "" {
+		return nil, ErrBrokerAddressRefused
+	}
+	if _, ok := parseStrictPort(port); !ok {
+		return nil, ErrBrokerAddressRefused
+	}
+	ips, err := p.resolveAll(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, ErrBrokerAddressRefused
+	}
+	for _, ip := range ips {
+		if err := CheckBrokerIP(ip); err != nil {
+			return nil, err
+		}
+		if p.isSelfService(ip, port) {
+			return nil, ErrBrokerAddressRefused
+		}
+	}
+	upstream := p.Upstream
+	if upstream == nil {
+		upstream = fromEnvironment
+	}
+	up, err := upstream(&url.URL{Scheme: "https", Host: net.JoinHostPort(host, port)})
+	if err != nil {
+		return nil, err
+	}
+	c, err := dialRace(ctx, ips, port, p.dialAttemptFor(up))
+	if err != nil {
+		return nil, fmt.Errorf("egress pinned dial failed: %w", err)
 	}
 	return c, nil
 }

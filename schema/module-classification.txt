@@ -585,6 +585,7 @@ go server/internal/exportfile core
 go server/internal/execpoolhost core
 go server/internal/extension core
 go server/internal/extension/conformance core
+go server/internal/extension/credentialhttp core
 go server/internal/extension/denohost core
 go server/internal/extension/egress core
 go server/internal/extension/host core
@@ -598,6 +599,7 @@ go server/internal/extension/uistream core
 go server/internal/extmgr core
 go server/internal/extmgr/aggregatecursor core
 go server/internal/extmgr/hostmodule core
+go server/internal/extmgr/httpbroker core
 go server/internal/extmgr/jobrunner core
 go server/internal/extmgr/mailhost core
 go server/internal/extmgr/storage core

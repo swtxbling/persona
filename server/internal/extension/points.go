@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/extension/credentialhttp"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -28,8 +29,85 @@ type Point struct {
 	Version   int
 	// NeedsRPC / NeedsHTTP: a contribution here needs the plugin to speak the protocol / serve HTTP.
 	NeedsRPC, NeedsHTTP bool
+	// NodeSafe reports whether this extension point may execute on a paired node.
+	// Hub-side-only points leave NodeSafe false.
+	NodeSafe bool
 	// Item checks one contribution and says its id.
 	Item func(raw json.RawMessage) (id string, err error)
+}
+
+// HostModulePoint describes a host-managed capability module exposed to extensions
+// under explicit opt-in policy. Fields remain unexported so capability invariants
+// (such as hub-only execution and NodeSafe prohibition) cannot be mutated by callers.
+type HostModulePoint struct {
+	name           string
+	namespace      string
+	version        int
+	permission     string
+	hubOnly        bool
+	nodeSafe       bool
+	defaultEnabled bool
+}
+
+// Name returns the canonical host module identifier.
+func (h HostModulePoint) Name() string { return h.name }
+
+// Namespace returns the RPC method namespace for this host module.
+func (h HostModulePoint) Namespace() string { return h.namespace }
+
+// Version returns the contract version of this host module.
+func (h HostModulePoint) Version() int { return h.version }
+
+// Permission returns the base hostmodule permission required to invoke this module.
+func (h HostModulePoint) Permission() string { return h.permission }
+
+// HubOnly reports whether execution is restricted exclusively to the hub host.
+func (h HostModulePoint) HubOnly() bool { return h.hubOnly }
+
+// NodeSafe reports whether this host module is permitted to run on paired nodes.
+// The v1 credential HTTP broker explicitly forbids NodeSafe.
+func (h HostModulePoint) NodeSafe() bool { return h.nodeSafe }
+
+// DefaultEnabled reports whether this host module starts enabled without opt-in.
+func (h HostModulePoint) DefaultEnabled() bool { return h.defaultEnabled }
+
+var hostModules = map[string]HostModulePoint{
+	credentialhttp.HostModuleName: {
+		name:           credentialhttp.HostModuleName,
+		namespace:      credentialhttp.HostModuleNamespace,
+		version:        credentialhttp.HostModuleVersion,
+		permission:     credentialhttp.PermissionUse,
+		hubOnly:        true,
+		nodeSafe:       false,
+		defaultEnabled: false,
+	},
+}
+
+// HostModule returns the immutable host module descriptor for name, if registered.
+func HostModule(name string) (HostModulePoint, bool) {
+	m, ok := hostModules[name]
+	return m, ok
+}
+
+// HostModules returns a defensive copy of all registered host module descriptors.
+func HostModules() map[string]HostModulePoint {
+	out := make(map[string]HostModulePoint, len(hostModules))
+	for k, v := range hostModules {
+		out[k] = v
+	}
+	return out
+}
+
+// ValidateHostModuleLocality refuses node-side execution for any hub-only host module.
+func ValidateHostModuleLocality(name string, onNode bool) error {
+	m, ok := hostModules[name]
+	if !ok {
+		return fmt.Errorf("unknown host module %q", name)
+	}
+	if onNode && (m.hubOnly || !m.nodeSafe) {
+		return credentialhttp.ErrNodeSafeForbidden
+	}
+	return nil
 }
 
 var connectorID = lazyre.New(`^[a-z][a-z0-9]*$`)

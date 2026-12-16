@@ -1470,6 +1470,9 @@ func (s *Service) conversationsInScope(ctx context.Context, withArchived bool, c
 		}
 		list = append(list, c)
 	}
+	if !s.crossSpaceDenied(ctx, callerSpace, "") && listScopeIncludes(scope, "") {
+		list = s.preserveOfflineConversations(ctx, here, "", list)
+	}
 	return s.dedupeAssistantConversations(here, list), here.Main
 }
 func listScopeIncludes(scope spaceprofile.ListScope, raw string) bool {

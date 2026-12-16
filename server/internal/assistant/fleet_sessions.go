@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -399,15 +398,7 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 			reviewWorktrees[e.Worktree] = true
 		}
 	}
-	if len(hide) > 0 || len(reviewWorktrees) > 0 {
-		kept := make([]proto.Session, 0, len(list))
-		for _, sess := range list {
-			if !hide[[2]string{machine, sess.SessionID}] && !reviewWorktrees[cmp.Or(sess.WorkspaceCwd, sess.Cwd)] {
-				kept = append(kept, sess)
-			}
-		}
-		list = kept
-	}
+	list = fleetinventory.FilterPublishedRows(machine, list, hide, reviewWorktrees)
 	if apart {
 		// Before the list: a session just archived is never in neither of them on the hub.
 		s.tellArchived(machine, archived, hide)
@@ -419,7 +410,7 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 	if f.shown == nil {
 		f.shown = map[string][]proto.Session{}
 	}
-	f.shown[machine] = awaitingReply(s.withoutHubDeleted(machine, list))
+	f.shown[machine] = fleetinventory.AwaitingReply(s.withoutHubDeleted(machine, list))
 	f.shownMu.Unlock()
 	event, payload := f.sent.Prepare(s.toldList(machine, list, &f.spaces), hello.SessionsPatch)
 	if event == "" {
@@ -478,19 +469,8 @@ type archivedSent struct {
 // tellArchived tells the hub machine's archived rows (fleet.archived) when they are not what it was told last, the reviewers in hide left out as from the list. sentMu is held.
 func (s *Service) tellArchived(machine string, part archivedPart, hide map[[2]string]bool) {
 	f := &s.fleet
-	var hidden []string
-	for k := range hide {
-		if k[0] == machine {
-			hidden = append(hidden, k[1])
-		}
-	}
-	sort.Strings(hidden)
-	rows := make([]proto.Session, 0, len(part.rows))
-	for _, r := range part.rows {
-		if !hide[[2]string{machine, r.SessionID}] {
-			rows = append(rows, r)
-		}
-	}
+	hidden := fleetinventory.HiddenSessionIDs(machine, hide)
+	rows := fleetinventory.FilterArchivedRows(machine, part.rows, hide)
 	b, _ := json.Marshal(rows)
 	sent := archivedSent{of: part.of, listed: part.listed, hidden: strings.Join(hidden, "\n"), n: len(b), sum: sha256.Sum256(b)}
 	if last, ok := f.archived[machine]; ok && last == sent {
@@ -513,17 +493,6 @@ func (s *Service) tellArchived(machine string, part archivedPart, hide map[[2]st
 	})
 }
 
-// awaitingReply are the rows of list the reply reminders can pick (replyWaits' first check), copied: only those are read of the list told last, and the whole decorated list is several KB a session. Never nil, even when none qualifies: a machine told once is not decorated again for the reminders (shownList).
-func awaitingReply(list []proto.Session) []proto.Session {
-	out := []proto.Session{}
-	for i := range list {
-		if list[i].AwaitsReply && list[i].State == proto.StateIdle {
-			out = append(out, list[i])
-		}
-	}
-	return out
-}
-
 // decoratedUnarchived returns a machine's sessions with the unified states, the pending interaction counts, what the assistant says of its conversations, the work and todos.
 func (s *Service) decoratedUnarchived(machine string, useLastGood bool, opts ...inventoryOption) ([]proto.Session, bool) {
 	list, known := s.nodeSessions(machine, nil, useLastGood)
@@ -533,49 +502,11 @@ func (s *Service) decoratedUnarchived(machine string, useLastGood bool, opts ...
 	return s.decorateInventory(machine, list, true, opts...), true
 }
 
-// addHeldRows keeps held messages reachable when their Agent is absent from a complete node list. It only changes the displayed inventory: a real listed row always wins, and the placeholder goes when no message is held for it.
+// addHeldRows keeps held messages reachable when their Agent is absent from a complete node list.
 func (s *Service) addHeldRows(machine string, list []proto.Session, held map[string][]proto.UndeliveredMessage) []proto.Session {
-	f := &s.fleet
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(held) == 0 {
-		delete(f.heldRows, machine)
-		return list
-	}
-	previous := f.heldRows[machine]
-	next := make(map[string]proto.Session, len(held))
-	listed := make(map[string]bool, len(list))
-	for i := range list {
-		sid := list[i].SessionID
-		listed[sid] = true
-		if len(held[sid]) > 0 {
-			next[sid] = archiveSnapshot(list[i])
-		}
-	}
-	missing := make([]string, 0, len(held))
-	for sid, messages := range held {
-		if len(messages) > 0 && !listed[sid] {
-			missing = append(missing, sid)
-		}
-	}
-	sort.Strings(missing)
-	for _, sid := range missing {
-		if row, ok := previous[sid]; ok {
-			next[sid] = row
-			list = append(list, archiveSnapshot(row)) // a fresh copy: decoration must not change the cache
-		} else {
-			list = append(list, proto.Session{MachineID: machine, SessionID: sid, Status: proto.StatusOffline})
-		}
-	}
-	if len(next) == 0 {
-		delete(f.heldRows, machine)
-	} else {
-		if f.heldRows == nil {
-			f.heldRows = map[string]map[string]proto.Session{}
-		}
-		f.heldRows[machine] = next
-	}
-	return list
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	return fleetinventory.AddHeldRows(&s.fleet.heldRows, machine, list, held, archiveSnapshot)
 }
 
 type inventoryOption struct{ publish bool }
@@ -627,6 +558,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	}
 	if complete {
 		list = s.addHeldRows(machine, list, held)
+		list = s.preserveOfflineConversations(context.Background(), s.settings(context.Background()), machine, list)
 	}
 	// A done turn nobody has seen is Just finished when it ended after this (#9751).
 	finishedSince := time.Now().Add(-justFinishedFor(s.triageCfg(context.Background())))
@@ -690,7 +622,9 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			kept := u // an Agent's, fresh from HeldMessages; its own variable, so only a row with some is allocated
 			list[i].Undelivered = &kept
 		}
-		list[i].SeenAt = seen[list[i].SessionID]
+		if t := seen[list[i].SessionID]; !t.IsZero() || !list[i].LogicalPlaceholder {
+			list[i].SeenAt = t
+		}
 		logicalrow.ApplySeenFallback(&list[i])
 		fleetview.LocalizeSession(lang, &list[i])
 		if list[i].StartErrorCode != "" {
@@ -721,18 +655,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		decorateLimit(&list[i]) // a subscription's usage limit and when it resets (limitwait)
 		list[i].TurnErrorCode = sessionTurnErrorCode(list[i])
 		putUpstreamTurn(&list[i], upstream)
-		if list[i].TurnError != "" {
-			if proto.UnrecoverableTurnErrorCode(list[i].TurnError) != "" {
-				list[i].TurnErrorKind = proto.TurnErrorUnrecoverable
-			}
-			if list[i].TurnErrorCode == proto.TurnErrorModelFallbackUnavailable {
-				list[i].TurnErrorKind = proto.TurnErrorUser
-			}
-			// Not worth a "Continue": the user signs in, fixes the key or the model; agents_work already retries the other transient 5xx.
-			if list[i].TurnErrorKind == "" && userTurnError(list[i].TurnErrorCode) && !models.TransientError(list[i].TurnError) {
-				list[i].TurnErrorKind = proto.TurnErrorUser
-			}
-		}
+		fleetinventory.ClassifyTurnError(&list[i], userTurnError, models.TransientError)
 		s.decorateWork(machine, &list[i], asking, finishedSince)
 		if launcherFailure && list[i].Work != nil && list[i].Work.On == proto.WaitUser {
 			list[i].Work = nil
@@ -924,55 +847,10 @@ func (s *Service) supervisedSessionDigested(machine, session string) bool {
 	return true
 }
 
-// clearStoppedAgentFromAssistant strips terminal stopped-agent read-only capabilities that an older node mistakenly applied to a non-default manager's offline assistant conversation (when the node's ownPersona.assistantProject did not recognize assistant-m-<hex> / health-m-<hex> directories).
-func clearStoppedAgentFromAssistant(row *proto.Session) {
-	if row == nil || !row.Assistant || row.LogicalPlaceholder || row.PaneID != "" || row.SourceKind != "" {
-		return
-	}
-	if row.Status != proto.StatusOffline && row.Status != proto.StatusInterrupted {
-		return
-	}
-	c := row.Capabilities
-	if c == nil || !c.Read || c.Send || !c.Terminal {
-		return
-	}
-	caps := *c
-	caps.Send = true
-	caps.Interrupt = true
-	caps.Approve = true
-	caps.Terminal = false
-	caps.StopCause = ""
-	row.Capabilities = &caps
-	row.ReadOnlyReason = ""
-}
+var clearStoppedAgentFromAssistant = fleetinventory.ClearStoppedAgentFromAssistant
 
-// applySupervisedQuietUnread keeps opt-in supervisor-digested task sessions out of Unread while preserving Needs you escalations, awaiting-reply questions, and sessions the owner personally replied to.
 func (s *Service) applySupervisedQuietUnread(mid string, list []proto.Session) {
-	if len(list) == 0 || !s.supervisedQuietUnreadEnabled() {
-		return
-	}
-	for i := range list {
-		row := &list[i]
-		if row.Assistant || row.SessionID == "" {
-			continue
-		}
-		if row.State == proto.StateNeedsYou || row.PendingInteractions > 0 || row.Status == proto.StatusBlocked || row.AwaitsReply {
-			continue
-		}
-		if !s.supervisedSessionDigested(mid, row.SessionID) {
-			continue
-		}
-		if row.State == proto.StateUnread {
-			row.State = proto.StateIdle
-		}
-		if row.Todo != nil {
-			t := *row.Todo
-			t.Supervised = true
-			row.Todo = &t
-		} else if ct := row.CompletedTodo(); ct != nil {
-			t := *ct
-			t.Supervised = true
-			row.SetCompletedTodo(&t)
-		}
+	if s.supervisedQuietUnreadEnabled() {
+		fleetinventory.ApplySupervisedQuietUnread(mid, list, s.supervisedSessionDigested)
 	}
 }

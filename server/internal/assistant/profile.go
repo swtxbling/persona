@@ -1726,6 +1726,7 @@ func (s *Service) viewConversations(ctx context.Context, v Settings, withArchive
 	}
 	if space == "" {
 		convs = s.appendExtraViewConversations(ctx, v, true, convs)
+		convs = s.preserveOfflineConversations(ctx, v, "", convs)
 	}
 	// Choose the authoritative copy before an archived row can expose a stale remote duplicate.
 	if !withArchived {
@@ -1780,6 +1781,110 @@ func (s *Service) appendExtraViewConversations(ctx context.Context, v Settings, 
 		}
 	}
 	return s.dedupeAssistantConversations(v, convs)
+}
+
+func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, machineFilter string, existing []proto.Session) []proto.Session {
+	p := sidebar.NewOfflinePreserver(machineFilter, v.MachineID, v.Main, v.BackgroundSupervisor,
+		s.preservedDirectionCandidates(ctx), v.normalizedPins(), s.sameMachine, s.canonical)
+	missing := p.Missing(existing)
+	if len(missing) == 0 || !s.bindPreservedBooks(ctx, v, p, missing, machineFilter == "") {
+		return existing
+	}
+	out, added := p.Preserve(ctx, existing)
+	if added > 0 && machineFilter == "" {
+		return s.dedupeAssistantConversations(v, out)
+	}
+	return out
+}
+
+func (s *Service) preservedDirectionCandidates(ctx context.Context) []sidebar.PreservedDirection {
+	seats, err := s.supervisors(ctx).ActiveSupervisors(ctx)
+	if err != nil {
+		return nil
+	}
+	s.directions.mu.Lock()
+	defer s.directions.mu.Unlock()
+	if !s.directionsLocked(ctx) {
+		return nil
+	}
+	var dirs []sidebar.PreservedDirection
+	for _, seat := range seats {
+		if !seat.IsDirection() || len(seat.Outside) > 0 {
+			continue
+		}
+		var dMachine, dName, fallback string
+		var dAt time.Time
+		if d := s.directions.m[seat.ID]; d != nil {
+			if d.Outside != nil || d.EndedAt != nil {
+				continue
+			}
+			dMachine, dName, dAt = d.MachineID, d.Name, d.At
+			if d.Told != nil {
+				fallback = d.Told.Name
+			}
+		}
+		dirs = append(dirs, sidebar.MergePreservedDirection(seat.ID, seat.MachineID, seat.Name, seat.CreatedAt, dMachine, dName, fallback, dAt))
+	}
+	return dirs
+}
+
+func (s *Service) bindPreservedBooks(ctx context.Context, v Settings, p *sidebar.OfflinePreserver, missing []string, finalize bool) bool {
+	deleted, err := s.deletedConversationsSnapshot(ctx)
+	if err != nil {
+		return false
+	}
+	archived, err := s.archiveSnapshot(ctx)
+	if err != nil {
+		return false
+	}
+	notedSpaces, err := s.readNotedSpaces(ctx, missing)
+	if err != nil {
+		return false
+	}
+	var delRows []sidebar.PreservedDeletion
+	for _, row := range deleted {
+		if slices.Contains(missing, row.ID) {
+			delRows = append(delRows, sidebar.NewPreservedDeletion(row.Machine, row.ID))
+		}
+	}
+	bookViews, _, _, _ := s.seedBookSessionViews(ctx, v)
+	s.fleet.rep.mu.RLock()
+	fleetViews := s.fleet.rep.sessions
+	s.fleet.rep.mu.RUnlock()
+	seen := make(map[[2]string]time.Time)
+	s.fleet.mu.Lock()
+	for k, at := range s.fleet.seen {
+		if slices.Contains(missing, k[1]) {
+			seen[k] = at
+		}
+	}
+	s.fleet.mu.Unlock()
+	feedAt := make(map[string]time.Time, len(missing))
+	s.tasks.mu.Lock()
+	for _, id := range missing {
+		for _, it := range s.tasks.feed[id] {
+			if it.At.After(feedAt[id]) {
+				feedAt[id] = it.At
+			}
+		}
+	}
+	s.tasks.mu.Unlock()
+	logical, _, _ := s.readLogicalIndex(true)
+	var finalizeRow func(*proto.Session)
+	if finalize {
+		finalizeRow = func(row *proto.Session) { models.FillRequestedModel(row); reconcileFoldedEffort(row) }
+	}
+	p.WithLedgers(s.store(), delRows, func(id string) bool { return archived[id] != nil }, notedSpaces, logical,
+		func(ctx context.Context, machine, id string) bool {
+			_, g, err := s.guestOf(ctx, machine, id)
+			return err != nil || g
+		},
+	).WithViews(bookViews, fleetViews, seen, feedAt, convtags.RowTags).WithMetaHelpers(
+		func(id string) time.Time { _, at := s.titleOf(id); return at },
+		func(id string) string { return s.titleMachine(ctx, id) },
+		s.physicalAliases, finalizeRow,
+	)
+	return true
 }
 
 func (s *Service) profileRoutes() {

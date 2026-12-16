@@ -630,7 +630,9 @@ func TestDistBudget(t *testing.T) {
 	// while keeping live owner/child turns protected (`integrations/antigravity/src/work-progress.ts`,
 	// `integrations/antigravity/lib/{work-progress,runtime}.js`) add 1,039 B packed over origin/main
 	// (500,563 B -> 501,602 B, exact measured size).
-	const budget = 501_602
+	// Recycling the ACP child whose MCP preload timed out (`integrations/antigravity/{src,lib}/acp.js`) adds 231 B
+	// packed (501,602 B -> 501,833 B, exact measured size).
+	const budget = 501_833
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

@@ -465,7 +465,8 @@ mcpPromptIssue(sessionId) {
   return undefined;
 }
 async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, timeoutMs, reason }) {
-  const child = probe.child;
+  let child = probe.child;
+  let timedOutProc = reason === "preload_timeout" ? child : null;
   const maxRetries = this.mcpPreloadRetryLimit;
   const deadline = Date.now() + this.mcpPreloadRecoveryBudgetMs;
   const sessionCwd = params.cwd;
@@ -474,8 +475,22 @@ async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, 
     sessionId,
     cwd: sessionCwd && existsSync(sessionCwd) ? sessionCwd : process.env.HOME || "/tmp",
   };
+  const recycleTimedOut = () => {
+    if (!timedOutProc) return null;
+    const stale = timedOutProc;
+    timedOutProc = null;
+    const gone = this._recycleChild(stale, "MCP preload timed out", false, "preload_timeout");
+    if (gone) {
+      removeMcpReceipt(probe.receipt);
+      probe.receipt = undefined;
+    }
+    return gone;
+  };
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    if (signal?.aborted) throw abortError(signal);
+    if (signal?.aborted) {
+      recycleTimedOut();
+      throw abortError(signal);
+    }
     // A resume retried at once meets the same unreachable Google. Wait for agy's next successful settings fetch, or
     // for this attempt's even share of what is left of the budget, keeping one share for the last resume itself.
     if (reason === "google_unreachable") await this._awaitNativeLog(child, GOOGLE_REACHED_MARKER, (deadline - Date.now()) / (maxRetries - attempt + 2), signal);
@@ -489,9 +504,41 @@ async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, 
       reason = "session_changed";
       break;
     }
-    const remainingMs = deadline - Date.now();
+    let remainingMs = deadline - Date.now();
     if (remainingMs <= 0) break;
+    // Inbox and guest workers require fresh runtime attestation after a process recycle.
+    if (reason === "preload_timeout" && (this.inbox || this.guest)) break;
     this.log(JSON.stringify({ event: "agy_mcp_preload", method: originMethod, outcome: "retrying", reason, attempt }));
+    if (reason === "preload_timeout") {
+      const gone = recycleTimedOut();
+      if (!gone) {
+        reason = "session_changed";
+        break;
+      }
+      try {
+        await this.ensureStarted(Math.min(timeoutMs || remainingMs, remainingMs), { signal });
+      } catch (err) {
+        if (signal?.aborted) throw abortError(signal);
+        if (err?.acpTimeout) {
+          reason = "retry_timeout";
+          break;
+        }
+        throw err;
+      }
+      if (signal?.aborted) throw abortError(signal);
+      const nextChild = this.proc;
+      if (!nextChild || !this._sessionSeqValid(sessionId, nextChild, seq)) {
+        reason = "session_changed";
+        break;
+      }
+      child = nextChild;
+      probe.child = nextChild;
+      remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        reason = "retry_timeout";
+        break;
+      }
+    }
     let res;
     try {
       res = await this.call("session/resume", resumeParams, Math.min(timeoutMs || remainingMs, remainingMs), {
@@ -505,7 +552,13 @@ async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, 
       else throw err;
       break;
     }
-    if (signal?.aborted) throw abortError(signal);
+    if (signal?.aborted) {
+      if (this._sessionSeqValid(sessionId, child, seq) && this._mcpPreloadIssue(probe) === "preload_timeout") {
+        timedOutProc = child;
+        recycleTimedOut();
+      }
+      throw abortError(signal);
+    }
     if (!this._sessionSeqValid(sessionId, child, seq)) {
       reason = "session_changed";
       break;
@@ -515,7 +568,10 @@ async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, 
       this.log(JSON.stringify({ event: "agy_mcp_preload", method: originMethod, outcome: "recovered", attempt }));
       return res;
     }
+    if (reason === "preload_timeout") timedOutProc = child;
   }
+  const gone = recycleTimedOut();
+  if (gone) await awaitSignal(gone, signal);
   throw this._mcpUnavailable(originMethod, reason);
 }
 async newSession({ cwd, mcpServers = [], additionalDirectories = [] }, { timeoutMs = 3e4, signal, onLateSession } = {}) {
@@ -647,7 +703,19 @@ async prompt(sessionId, promptBlocks, opts) {
   }
   return this.call("session/prompt", { sessionId, prompt: promptBlocks }, 0, opts);
 }
-async cancel(sessionId,path="cancel"){this.notify("session/cancel",{sessionId},path)}async closeSession(sessionId,{noSpawn=!1}={}){if(this.evictSession(sessionId),noSpawn){if(!this.proc||this.closed)return{};try{return await this._rawCall("session/close",{sessionId},1e4)}catch(error){if(error?.authRecovery)throw error;return{}}}if((this.inbox||this.guest)&&!this.proc)return{};try{return await this.call("session/close",{sessionId},1e4)}catch(error){if(error?.authRecovery)throw error;return{}}}recycle(reason="agy acp recycled",quiet=!1,killReason){const child=this.proc,err=reason instanceof Error?reason:new Error(reason);return child&&(this.recycledChildren??=new WeakSet).add(child),!child||!this._forget(child,err)?Promise.resolve():(quiet||this.log(`agy acp: replacing the process (${err.message})`),this._kill(child,killReason??reason))}stop(err,reason){if(!this.closeError&&err)this.closeError=err;const stopErr=this.closeError||stoppedError();this.closeError?this.startAbort.abort(this.closeError):this.startAbort.abort();this.closed=!0;const child=this.proc;return child&&(this._forget(child,stopErr),this._kill(child,reason??(err?`error:${formatKillReason(err)}`:"shutdown"))),Promise.all([...this.dying,...[...this.startFlights].map(f=>f.catch(()=>{}))]).then(()=>{for(const c of[...this.nativeLogs.keys()])(!c?.pid||c.exitCode!==null||c.signalCode!==null)&&this._removeNativeLog(c)})}}function stoppedError(){return new Error("agy acp client stopped")}
+async cancel(sessionId,path="cancel"){this.notify("session/cancel",{sessionId},path)}async closeSession(sessionId,{noSpawn=!1}={}){if(this.evictSession(sessionId),noSpawn){if(!this.proc||this.closed)return{};try{return await this._rawCall("session/close",{sessionId},1e4)}catch(error){if(error?.authRecovery)throw error;return{}}}if((this.inbox||this.guest)&&!this.proc)return{};try{return await this.call("session/close",{sessionId},1e4)}catch(error){if(error?.authRecovery)throw error;return{}}}
+_recycleChild(expectedProc, reason = "agy acp recycled", quiet = false, killReason) {
+  if (!expectedProc || this.proc !== expectedProc) return null;
+  const err = reason instanceof Error ? reason : new Error(reason);
+  (this.recycledChildren ??= new WeakSet()).add(expectedProc);
+  if (!this._forget(expectedProc, err)) return null;
+  if (!quiet) this.log(`agy acp: replacing the process (${err.message})`);
+  return this._kill(expectedProc, killReason ?? reason);
+}
+recycle(reason = "agy acp recycled", quiet = false, killReason) {
+  return this._recycleChild(this.proc, reason, quiet, killReason) ?? Promise.resolve();
+}
+stop(err,reason){if(!this.closeError&&err)this.closeError=err;const stopErr=this.closeError||stoppedError();this.closeError?this.startAbort.abort(this.closeError):this.startAbort.abort();this.closed=!0;const child=this.proc;return child&&(this._forget(child,stopErr),this._kill(child,reason??(err?`error:${formatKillReason(err)}`:"shutdown"))),Promise.all([...this.dying,...[...this.startFlights].map(f=>f.catch(()=>{}))]).then(()=>{for(const c of[...this.nativeLogs.keys()])(!c?.pid||c.exitCode!==null||c.signalCode!==null)&&this._removeNativeLog(c)})}}function stoppedError(){return new Error("agy acp client stopped")}
 const LAUNCH_PREFIX = "persona-agy-", OWNER_FILE = ".persona-owner", LEGACY_ORPHAN_MAX_AGE_MS = 7 * 864e5, DEFAULT_ORPHAN_SCAN_LIMIT = 256;
 const activeLaunchDirs = new Map, activeLaunchIds = new Set;
 let exitHookRegistered = false;

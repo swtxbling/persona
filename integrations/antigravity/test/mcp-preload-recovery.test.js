@@ -39,6 +39,17 @@ function cfg() {
 function record(entry) {
   if (callsPath) appendFileSync(callsPath, JSON.stringify({ ...entry, at: Date.now() }) + '\\n')
 }
+function totalResumes() {
+  if (!callsPath) return resumeCount
+  try {
+    return readFileSync(callsPath, 'utf8')
+      .split('\\n')
+      .filter(Boolean)
+      .filter((line) => JSON.parse(line).method === 'session/resume').length
+  } catch {
+    return resumeCount
+  }
+}
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\\n')
 }
@@ -101,9 +112,9 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('close', () =>
   }
   if (msg.method === 'session/resume') {
     resumeCount++
+    const n = totalResumes()
     const warnCount = Number(c.warnOnResumeCount || 0)
-    const delayMs = Number((Array.isArray(c.resumeDelays) ? c.resumeDelays[resumeCount - 1] : c.resumeDelayMs) || 0)
-    const n = resumeCount
+    const delayMs = Number((Array.isArray(c.resumeDelays) ? c.resumeDelays[n - 1] : c.resumeDelayMs) || 0)
     setTimeout(async () => {
       // While Google is unreachable agy starts no MCP server; it logs the failed settings fetch instead.
       if (n <= Number(c.unreachableResumes || 0)) {
@@ -112,11 +123,11 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('close', () =>
           setTimeout(() => appendFileSync(logFile, ${JSON.stringify(GOOGLE_REACHED)}), Number(c.reachedAfterMs))
         }
       } else await preload(msg, msg.params.sessionId, c)
-      if (logFile && resumeCount <= warnCount) appendFileSync(logFile, ${JSON.stringify(PRELOAD_WARN)})
+      if (logFile && n <= warnCount) appendFileSync(logFile, ${JSON.stringify(PRELOAD_WARN)})
       send({
         jsonrpc: '2.0',
         id: msg.id,
-        result: { models: { availableModels: [{ id: 'm-resume-' + resumeCount }] } },
+        result: { models: { availableModels: [{ id: 'm-resume-' + n }] } },
       })
     }, delayMs)
     return
@@ -452,9 +463,10 @@ describe('agy acp MCP preload timeout detection and recovery', () => {
       await client.prompt(sessionId, [{ type: 'text', text: 'First input' }])
     }, { code: 'agy_mcp_unavailable' })
     assert.equal(client.isSessionLoaded('s-new-exhaust'), false)
-    assert.deepEqual(calls().map((call) => call.method).slice(1), [
-      'session/new', 'session/resume', 'session/resume',
-    ])
+    assert.deepEqual(
+      calls().filter((call) => call.method.startsWith('session/')).map((call) => call.method),
+      ['session/new', 'session/resume', 'session/resume'],
+    )
   })
 
   it('respects abort signal during preload timeout recovery and rolls back newSession on abort', TIMEOUT, async (t) => {
@@ -485,8 +497,8 @@ describe('agy acp MCP preload timeout detection and recovery', () => {
   it('bounds recovery within mcpPreloadRecoveryBudgetMs without throwing an unhandled timeout', TIMEOUT, async (t) => {
     const { dir, client, logs, calls } = makeHarness(
       t,
-      { warnOnResumeCount: 5, resumeDelays: [0, 800] },
-      { mcpPreloadRetryLimit: 2, mcpPreloadRecoveryBudgetMs: 120 },
+      { warnOnResumeCount: 5, resumeDelays: [0, 2_000] },
+      { mcpPreloadRetryLimit: 2, mcpPreloadRecoveryBudgetMs: 350 },
     )
     await assert.rejects(client.ensureSessionLoaded('s-budget', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
     assert.equal(calls().filter((c) => c.method === 'session/resume').length, 2)

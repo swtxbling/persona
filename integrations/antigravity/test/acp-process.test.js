@@ -653,11 +653,15 @@ describe('ACP session recovery', () => {
 
   it('records loadedAt only after a resume with successful MCP preload', async () => {
     const client = new AgyAcpClient({ mcpPreloadRetryLimit: 1, mcpPreloadRecoveryBudgetMs: 5_000 })
-    const proc = { pid: 606 }
-    client.proc = proc
-    client.ready = true
+    let nextPid = 606
+    const startFake = () => {
+      client.proc = { pid: nextPid++ }
+      client.ready = true
+      client.startedAt = Date.now()
+    }
+    startFake()
     client.startedAt = Date.now() - 50
-    client.ensureStarted = async () => {}
+    client.ensureStarted = async () => { if (!client.proc) startFake() }
     client._nativeLogOffset = () => 0
     let preloadTimedOut = true
     client._sawMcpPreloadTimeout = () => preloadTimedOut
@@ -671,6 +675,7 @@ describe('ACP session recovery', () => {
     await assert.rejects(client.ensureSessionLoaded('s-mcp-exhaust', '/tmp', mcpServers, []), { code: 'agy_mcp_unavailable' })
     assert.equal(resumeCalls, 2)
     assert.equal(client.isSessionLoaded('s-mcp-exhaust'), false)
+    assert.equal(client.proc, null)
 
     preloadTimedOut = false
     const before = Date.now()
@@ -682,11 +687,15 @@ describe('ACP session recovery', () => {
 
   it('does not resurrect a closed session when closeSession races with MCP preload recovery', async () => {
     const client = new AgyAcpClient({ mcpPreloadRetryLimit: 2, mcpPreloadRecoveryBudgetMs: 5_000 })
-    const proc = { pid: 707 }
-    client.proc = proc
-    client.ready = true
+    let nextPid = 707
+    const startFake = () => {
+      client.proc = { pid: nextPid++ }
+      client.ready = true
+      client.startedAt = Date.now()
+    }
+    startFake()
     client.startedAt = Date.now() - 50
-    client.ensureStarted = async () => {}
+    client.ensureStarted = async () => { if (!client.proc) startFake() }
     client._nativeLogOffset = () => 0
     let calls = 0
     let resolveRecovery
@@ -713,11 +722,15 @@ describe('ACP session recovery', () => {
 
   it('guards newSession MCP recovery availableModels, stale invalidSession errors, late rollbackLate, and cleans up eviction tokens without leaking', async () => {
     const client = new AgyAcpClient({ mcpPreloadRetryLimit: 2, mcpPreloadRecoveryBudgetMs: 5_000 })
-    const proc = { pid: 808 }
-    client.proc = proc
-    client.ready = true
+    let nextPid = 808
+    const startFake = () => {
+      client.proc = { pid: nextPid++ }
+      client.ready = true
+      client.startedAt = Date.now()
+    }
+    startFake()
     client.startedAt = Date.now() - 100
-    client.ensureStarted = async () => {}
+    client.ensureStarted = async () => { if (!client.proc) startFake() }
     client._nativeLogOffset = () => 0
     client._rawCall = async () => ({})
 

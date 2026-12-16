@@ -41,6 +41,17 @@ function cfg() {
 function record(entry) {
   if (callsPath) appendFileSync(callsPath, JSON.stringify({ pid: process.pid, ...entry }) + '\\n')
 }
+function totalResumes() {
+  if (!callsPath) return resumeCount
+  try {
+    return readFileSync(callsPath, 'utf8')
+      .split('\\n')
+      .filter(Boolean)
+      .filter((line) => JSON.parse(line).method === 'session/resume').length
+  } catch {
+    return resumeCount
+  }
+}
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\\n')
 }
@@ -57,12 +68,13 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', (line)
   }
   if (msg.method === 'session/resume') {
     resumeCount++
+    const n = totalResumes()
     const warnCount = Number(c.warnOnResumeCount || 0)
-    if (logFile && resumeCount <= warnCount) appendFileSync(logFile, ${JSON.stringify(PRELOAD_WARN)})
+    if (logFile && n <= warnCount) appendFileSync(logFile, ${JSON.stringify(PRELOAD_WARN)})
     send({
       jsonrpc: '2.0',
       id: msg.id,
-      result: { models: { availableModels: [{ id: 'm-resume-' + resumeCount }] } },
+      result: { models: { availableModels: [{ id: 'm-resume-' + n }] } },
     })
     return
   }
@@ -177,10 +189,13 @@ describe('AgyAcpClient session load, preload recovery fencing, and usageCli abor
 
     const res = await client.ensureSessionLoaded('s-mcp-recycle', dir, MCP_SERVERS)
     assert.equal(recycledOnce, true)
-    assert.equal(pids().length, 2)
-    const proc2Pid = client.proc.pid
+    assert.equal(pids().length, 3, 'proc1 recycled before resume, proc2 recycled after preload timeout, proc3 recovered')
+    const [, proc2Pid, proc3Pid] = pids()
+    assert.equal(client.proc.pid, proc3Pid)
     const resumesOnProc2 = calls().filter((c) => c.method === 'session/resume' && c.pid === proc2Pid)
-    assert.equal(resumesOnProc2.length, 2, 'replacement child must detect preload timeout from offset 0 and retry once')
+    const resumesOnProc3 = calls().filter((c) => c.method === 'session/resume' && c.pid === proc3Pid)
+    assert.equal(resumesOnProc2.length, 1, 'replacement child must detect preload timeout from offset 0')
+    assert.equal(resumesOnProc3.length, 1, 'recovery must recycle proc2 and retry on a clean child')
     assert.equal(client.isSessionLoaded('s-mcp-recycle'), true)
     assert.equal(client.loadedSessions.get('s-mcp-recycle')?.mcpKey, JSON.stringify(MCP_SERVERS))
     assert.equal(client.availableModels?.[0]?.id, 'm-resume-2')
@@ -199,7 +214,11 @@ describe('AgyAcpClient session load, preload recovery fencing, and usageCli abor
         await clientRef.recycle('recycle during preload retry')
       }
     })
-    const { dir, client, calls, pids } = makeHarness(t, { warnOnResumeCount: 5 }, { proxy, mcpPreloadRetryLimit: 2 })
+    const { dir, client, calls, pids } = makeHarness(
+      t,
+      { warnOnResumeCount: 0 },
+      { proxy, verifyPersonaMcp: true, mcpPreloadRetryLimit: 2 },
+    )
     clientRef = client
 
     await assert.rejects(client.ensureSessionLoaded('s-retry-recycle', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })

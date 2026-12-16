@@ -889,9 +889,9 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.urgent_relay": {
 			Title: "Urgent inter-conversation messages",
-			About: "off (the default): conversation_send messages keep standard FIFO queueing and the 2-minute post-user quiet wait. " +
-				"on: urgent and p0 conversation_send messages jump ahead of normal queued relays and skip the 2-minute quiet window; " +
-				"authorized interrupt: true requests (from main or carrying verified owner words) reuse native Interject preemption on " +
+			About: "off (the default): urgent and p0 conversation_send messages still jump ahead of normal queued relays and ordinary supervision, " +
+				"while active turns are not interrupted. " +
+				"on: authorized interrupt: true requests (from main or carrying verified owner words) also reuse native Interject preemption on " +
 				"busy non-owner turns while keeping active owner turns protected. Applies from the next send",
 			Value: "true or false",
 		},

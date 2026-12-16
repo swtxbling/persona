@@ -358,7 +358,7 @@ type relayMsg struct {
 	// LookBy/LookByTold track 24h unread notices for watched kept sends (keptwatch, #22428); older versions drop them.
 	LookBy     time.Time `json:"look_by,omitzero"`
 	LookByTold bool      `json:"look_by_told,omitempty"`
-	// Priority carries an optional conversation_send urgency ("urgent" | "p0") when Settings.UrgentRelay is enabled.
+	// Priority carries an optional conversation_send urgency ("urgent" | "p0") for priority queue preemption.
 	Priority string `json:"priority,omitempty"`
 	// QueueAlerted records that a one-shot queue-wait timeout reminder was already sent to msg.From.
 	QueueAlerted bool `json:"queue_alerted,omitempty"`
@@ -978,7 +978,8 @@ func (s *Service) admitRelay(to string, msg relayMsg, durable bool) (int, error)
 	msg.QueuedAt, msg.Depth = time.Now().UTC(), len(b.st.Queue[to])+1
 	previousQueue, hadQueue := b.st.Queue[to]
 	var previousPending map[string]superviseSignal
-	b.st.Queue[to] = append(previousQueue, msg)
+	pinHead := b.draining[to] || len(previousQueue) > 0 && isRelayHeadPinned(previousQueue[0])
+	b.st.Queue[to] = supervisequeue.InsertQueued(previousQueue, msg, pinHead, relayQueueTier)
 	if msg.Tool == superviseTool {
 		if signals, structured := decodeDigestSignals(msg.Signals); structured {
 			// Queue admission and outbox acknowledgment share this one durable write (#5732).

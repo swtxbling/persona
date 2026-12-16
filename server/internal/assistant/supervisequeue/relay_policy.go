@@ -37,8 +37,8 @@ const (
 const (
 	RankAnswer = iota
 	RankDecision
-	RankUrgentP0 // opt-in urgent p0 conversation_send (when Settings.UrgentRelay is enabled)
-	RankUrgent   // opt-in urgent conversation_send (when Settings.UrgentRelay is enabled)
+	RankUrgentP0 // urgent p0 conversation_send (preempts normal traffic and ordinary supervision)
+	RankUrgent   // urgent conversation_send (preempts normal traffic and ordinary supervision)
 	RankReport
 	RankHandover
 	RankOther
@@ -234,17 +234,17 @@ func RelayRankIn(tool, askAnswerTool, noticeTool, handover string, decisionWaiti
 	return RelayRankInWith(tool, askAnswerTool, noticeTool, handover, decisionWaiting, lead, "", false)
 }
 
-// RelayRankInWith computes the queue rank of a relay message, placing opt-in urgent/p0
-// conversation_send messages ahead of ordinary reports and normal conversation traffic when urgentRelay is on.
-func RelayRankInWith(tool, askAnswerTool, noticeTool, handover string, decisionWaiting, lead bool, priority string, urgentRelay bool) int {
+// RelayRankInWith computes the queue rank of a relay message, placing urgent/p0
+// conversation_send messages ahead of ordinary reports, handovers, and normal supervision/traffic.
+func RelayRankInWith(tool, askAnswerTool, noticeTool, handover string, decisionWaiting, lead bool, priority string, _ bool) int {
 	switch {
 	case tool == askAnswerTool:
 		return RankAnswer
 	case decisionWaiting:
 		return RankDecision
-	case urgentRelay && tool == "conversation_send" && priority == relaypriority.P0:
+	case relaypriority.QueueTier(tool, priority) == 0:
 		return RankUrgentP0
-	case urgentRelay && tool == "conversation_send" && priority == relaypriority.Urgent:
+	case relaypriority.QueueTier(tool, priority) == 1:
 		return RankUrgent
 	case tool == noticeTool:
 		return RankReport
@@ -367,7 +367,7 @@ func NewRelayCandidate(hold time.Duration, stuck, owner, urgentConv bool, rank i
 
 // PickRelayIndex chooses the next eligible queued message index (-1 when all are held) and
 // the shortest wait duration until a held message becomes eligible.
-func PickRelayIndex(items []RelayCandidate, now time.Time, maxWait time.Duration, urgentRelay bool) (idx int, wait time.Duration) {
+func PickRelayIndex(items []RelayCandidate, now time.Time, maxWait time.Duration, _ bool) (idx int, wait time.Duration) {
 	idx = -1
 	stuck := -1
 	for j, m := range items {
@@ -392,19 +392,17 @@ func PickRelayIndex(items []RelayCandidate, now time.Time, maxWait time.Duration
 			}
 			continue
 		}
-		if urgentRelay {
-			if m.urgentConv != picked.urgentConv {
-				if m.urgentConv {
-					idx = j
-				}
-				continue
+		if m.urgentConv != picked.urgentConv {
+			if m.urgentConv {
+				idx = j
 			}
-			if m.urgentConv && m.rank != picked.rank {
-				if m.rank < picked.rank {
-					idx = j
-				}
-				continue
+			continue
+		}
+		if m.urgentConv && m.rank != picked.rank {
+			if m.rank < picked.rank {
+				idx = j
 			}
+			continue
 		}
 		aged := !m.queuedSince.IsZero() && now.Sub(m.queuedSince) >= maxWait
 		pickedAged := !picked.queuedSince.IsZero() && now.Sub(picked.queuedSince) >= maxWait

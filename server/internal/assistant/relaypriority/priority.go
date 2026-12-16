@@ -62,10 +62,23 @@ func Rank(priority string, ownerAuthorized bool) int {
 	return 2
 }
 
+// QueueTier maps a relay's tool and priority to an ascending queue-ordering tier
+// (lower goes first): 0 = p0 conversation_send, 1 = urgent conversation_send, 2 = normal.
+func QueueTier(tool, priority string) int {
+	if tool != "conversation_send" {
+		return 2
+	}
+	norm, err := Parse(priority)
+	if err != nil {
+		return 2
+	}
+	return Rank(norm, false)
+}
+
 // ValidateRelay validates a conversation_send priority/interrupt request and computes the
-// effective urgent and interject flags when urgentEnabled is on.
-// Syntax and authorization checks always fail closed even when the opt-in switch is off;
-// when urgentEnabled is false, valid requests fall back to normal FIFO behavior.
+// effective urgent and interject flags.
+// Syntax and authorization checks always fail closed. Valid urgent/p0 requests always activate
+// queue-level priority preemption; mid-turn interrupt preemption additionally requires urgentEnabled.
 func ValidateRelay(rawPriority string, interrupt, hasOwnerQuote, fromMain, urgentEnabled bool) (norm string, effectiveUrgent, effectiveInterject bool, err error) {
 	norm, err = Parse(rawPriority)
 	if err != nil {
@@ -82,11 +95,8 @@ func ValidateRelay(rawPriority string, interrupt, hasOwnerQuote, fromMain, urgen
 			return "", false, false, ErrInterruptUnauthorized
 		}
 	}
-	if !urgentEnabled {
-		return norm, false, false, nil
-	}
 	effectiveUrgent = IsUrgent(norm, false)
-	effectiveInterject = interrupt && effectiveUrgent
+	effectiveInterject = urgentEnabled && interrupt && effectiveUrgent
 	return norm, effectiveUrgent, effectiveInterject, nil
 }
 

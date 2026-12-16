@@ -243,7 +243,7 @@ func (b *relayBook) pickLocked(to string, lead bool, now time.Time, urgentRelay 
 		items[j] = supervisequeue.NewRelayCandidate(
 			max(b.holdLocked(to, m, now, urgentRelay), lookAfter, backoff),
 			hasStuck && m == last, m.Owner,
-			urgentRelay && m.Tool == "conversation_send" && relaypriority.IsUrgent(m.Priority, false),
+			relaypriority.QueueTier(m.Tool, m.Priority) < 2,
 			m.rankInWith(lead, urgentRelay), m.queuedSince(),
 		)
 	}

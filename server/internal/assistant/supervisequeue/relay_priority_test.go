@@ -31,11 +31,16 @@ func TestRelayRankInWithUrgentPriority(t *testing.T) {
 		t.Fatalf("unexpected rank order: %d %d %d %d %d %d %d",
 			RankAnswer, RankDecision, RankUrgentP0, RankUrgent, RankReport, RankHandover, RankOther)
 	}
-	// Default OFF: urgent/p0 conversation_send ranks as RankOther.
-	if got := RelayRankInWith("conversation_send", "ask_answer", "notice", "", false, false, relaypriority.P0, false); got != RankOther {
-		t.Fatalf("default-off p0 rank = %d, want RankOther (%d)", got, RankOther)
+	// Explicit urgent/p0 conversation_send ranks ahead of ordinary reports and normal supervision even when urgentRelay is false.
+	if got := RelayRankInWith("conversation_send", "ask_answer", "notice", "", false, false, relaypriority.P0, false); got != RankUrgentP0 {
+		t.Fatalf("default-off p0 rank = %d, want RankUrgentP0 (%d)", got, RankUrgentP0)
 	}
-	// Opt-in ON: p0 > urgent > normal, and non-conversation_send ignores priority.
+	if got := RelayRankInWith("conversation_send", "ask_answer", "notice", "", false, false, relaypriority.Urgent, false); got != RankUrgent {
+		t.Fatalf("default-off urgent rank = %d, want RankUrgent (%d)", got, RankUrgent)
+	}
+	if got := RelayRankInWith("conversation_send", "ask_answer", "notice", "", false, false, "", false); got != RankOther {
+		t.Fatalf("normal conversation_send rank = %d, want RankOther (%d)", got, RankOther)
+	}
 	if got := RelayRankInWith("conversation_send", "ask_answer", "notice", "", false, false, relaypriority.P0, true); got != RankUrgentP0 {
 		t.Fatalf("enabled p0 rank = %d, want RankUrgentP0 (%d)", got, RankUrgentP0)
 	}
@@ -190,7 +195,15 @@ func TestPickRelayIndexUrgentAndDefaultOff(t *testing.T) {
 		t.Fatalf("PickRelayIndex(urgentRelay=true) = %d, want 2 (first p0)", idx)
 	}
 
-	// With urgentRelay disabled (default off), normal aged message wins FIFO.
+	// Even with urgentRelay disabled, explicit p0 and urgent candidates preempt aged normal supervision
+	// while preserving strict FIFO within each priority tier.
+	if idx, _ := PickRelayIndex(items, now, 5*time.Minute, false); idx != 2 {
+		t.Fatalf("PickRelayIndex(urgentRelay=false with p0) = %d, want 2 (first p0)", idx)
+	}
+	if idx, _ := PickRelayIndex(items[:2], now, 5*time.Minute, false); idx != 1 {
+		t.Fatalf("PickRelayIndex(urgentRelay=false with urgent over aged normal) = %d, want 1 (urgent)", idx)
+	}
+	// With urgentRelay disabled and no explicit priority, normal aged message wins FIFO.
 	offItems := []RelayCandidate{
 		NewRelayCandidate(0, false, false, false, RankOther, t0),
 		NewRelayCandidate(0, false, false, false, RankOther, now.Add(-time.Minute)),

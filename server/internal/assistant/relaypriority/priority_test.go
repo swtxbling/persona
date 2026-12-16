@@ -44,6 +44,26 @@ func TestParseAndRank(t *testing.T) {
 	if IsUrgent("", false) || !IsUrgent(Urgent, false) || !IsUrgent(P0, false) || !IsUrgent("", true) {
 		t.Fatal("IsUrgent mismatch")
 	}
+	for _, tc := range []struct {
+		tool     string
+		priority string
+		want     int
+	}{
+		{"conversation_send", P0, 0},
+		{"conversation_send", " P0 ", 0},
+		{"conversation_send", Urgent, 1},
+		{"conversation_send", "Urgent", 1},
+		{"conversation_send", Normal, 2},
+		{"conversation_send", "", 2},
+		{"conversation_send", "invalid", 2},
+		{"supervise", "", 2},
+		{"supervise", P0, 2},
+		{"task_notice", Urgent, 2},
+	} {
+		if got := QueueTier(tc.tool, tc.priority); got != tc.want {
+			t.Fatalf("QueueTier(%q, %q) = %d, want %d", tc.tool, tc.priority, got, tc.want)
+		}
+	}
 }
 
 func TestValidateRelayMatrix(t *testing.T) {
@@ -65,11 +85,11 @@ func TestValidateRelayMatrix(t *testing.T) {
 			urgentEnabled: false,
 		},
 		{
-			name:          "default off urgent request accepted but produces zero urgent effect",
+			name:          "default off urgent request activates queue priority without interject",
 			rawPriority:   "urgent",
 			urgentEnabled: false,
 			wantNorm:      Urgent,
-			wantUrgent:    false,
+			wantUrgent:    true,
 			wantInterject: false,
 		},
 		{
@@ -110,13 +130,13 @@ func TestValidateRelayMatrix(t *testing.T) {
 			wantInterject: true,
 		},
 		{
-			name:          "main urgent interrupt falls back to normal when switch is disabled",
+			name:          "main urgent interrupt keeps queue priority while gating interject when switch is disabled",
 			rawPriority:   "p0",
 			interrupt:     true,
 			fromMain:      true,
 			urgentEnabled: false,
 			wantNorm:      P0,
-			wantUrgent:    false,
+			wantUrgent:    true,
 			wantInterject: false,
 		},
 		{

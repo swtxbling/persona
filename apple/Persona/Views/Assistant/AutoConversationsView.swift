@@ -1,5 +1,13 @@
 import PersonaKit
+import PersonaWire
 import SwiftUI
+
+/// Renders an existing display choice as a checked item in either conversation menu.
+func conversationDisplayOption(_ title: String, isOn: @escaping () -> Bool,
+                               save: @escaping @MainActor (Bool) async -> Void, id: String) -> some View {
+    Toggle(title, isOn: Binding(get: isOn, set: { value in Task { await save(value) } }))
+        .accessibilityIdentifier(id)
+}
 
 /// Which All Chats the sidebar opens: filtered to one source of Auto Chats (`AutoConversationSource.id`), or all (nil).
 struct AutoConversationsRoute: Identifiable, Hashable {
@@ -112,8 +120,10 @@ struct AutoConversationsView: View {
             .toolbar {
                 // ✕ at the leading corner, the page's own menu at the trailing one (#9653).
                 SheetClose { dismiss() }
-                if let on = model.assistantConfig?.recentTaskChats {
-                    ToolbarItem(placement: .primaryAction) { recentMenu(on) }
+                let recent = model.assistantConfig?.recentTaskChats
+                let originReader = ConversationOriginDisplay.editableReader(in: model)
+                if recent != nil || originReader != nil {
+                    ToolbarItem(placement: .primaryAction) { displayMenu(recent: recent, originReader: originReader) }
                 }
             }
             .confirmPermanentDelete(deleting)
@@ -124,13 +134,18 @@ struct AutoConversationsView: View {
         }
     }
 
-    /// The sidebar's Show Scheduled Task Chats (#8324) at the top left, opposite Done: the same setting as Assistant
-    /// Profile's, a check in a menu that applies at once. Only with a hub that keeps the setting.
-    private func recentMenu(_ on: Bool) -> some View {
+    /// Display choices shared with the sidebar. Only offer choices the current hub can save.
+    private func displayMenu(recent: Bool?, originReader: UIPlacementReader?) -> some View {
         Menu {
-            Section(AssistantProfileView.recentHeading) {
-                Toggle(AssistantProfileView.recentTitle, isOn: Binding(get: { on }, set: { v in Task { await model.setRecentTaskChats(v) } }))
-                    .accessibilityIdentifier("auto-recent-task-chats")
+            if let recent {
+                Section(AssistantProfileView.recentHeading) {
+                    conversationDisplayOption(AssistantProfileView.recentTitle, isOn: { recent }, save: { shown in
+                        await model.setRecentTaskChats(shown)
+                    }, id: "auto-recent-task-chats")
+                }
+            }
+            if let originReader {
+                ConversationOriginDisplay.toggle(in: model, reader: originReader)
             }
         } label: {
             ThemedIcon(Theme.Icon.more)
@@ -246,7 +261,9 @@ struct AutoConversationsView: View {
                             Text(title).font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
                         }
                         if directionMarkVisible { DirectionRowIndicator() }
-                        if let from { AutoSourceMark(source: from, opener: opener) } // what opened it, as in the sidebar (#3758, #5195)
+                        if let from {
+                            AutoSourceMark(source: from, opener: opener, visible: ConversationOriginDisplay.showsMark(in: model))
+                        }
                     }
                     if !detail.isEmpty {
                         Text(detail).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)

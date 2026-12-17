@@ -10,6 +10,9 @@ import type { Session } from "../lib/types";
 import { setAgentDetails } from "../lib/context-usage";
 import { when } from "../lib/format";
 import { stateCount, stateName } from "../lib/state-labels";
+import * as placementsClient from "../lib/ui-placements-client";
+import { SidebarConversationsPlacementContext } from "./ConversationRowDecorations";
+import { DEFAULT_SIDEBAR_CONVERSATIONS } from "./sidebar-placements";
 import type { RowHoverDetail } from "./SidebarRowHover";
 import { AgentRow, PersonaRow, SessionRow } from "./Sidebar";
 import { InSidebarRoot, isSplitStagePath, unreadShown } from "./SidebarRows";
@@ -494,13 +497,25 @@ describe("SessionRow scheduled-task origin fallback (#25038)", () => {
     const plain = renderToStaticMarkup(<SessionRow {...rowProps} s={conv} showState={false} active={false} />);
     expect(plain).not.toContain("data-origin-mark");
 
-    const fromTask = renderToStaticMarkup(<SessionRow {...rowProps} s={conv} showState={false} active={false} taskChats={taskChats} />);
-    expect(fromTask).toContain('data-origin-mark="task"');
+    const taskRow = <SessionRow {...rowProps} s={conv} showState={false} active={false} taskChats={taskChats} />;
+    expect(renderToStaticMarkup(taskRow)).not.toContain("data-origin-mark");
 
-    const fromBg = renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...conv, session_id: "bg" }} showState={false} active={false} background="bg" />);
-    expect(fromBg).toContain('data-origin-mark="task"');
-
-    const explicitUser = renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...conv, origin: "user" }} showState={false} active={false} taskChats={taskChats} />);
-    expect(explicitUser).not.toContain("data-origin-mark");
+    const writable = vi.spyOn(placementsClient, "usePublicUIPlacementsReadOnly").mockReturnValue(undefined);
+    const shown = {
+      ...DEFAULT_SIDEBAR_CONVERSATIONS,
+      rowDisplay: { ...DEFAULT_SIDEBAR_CONVERSATIONS.rowDisplay, originMark: true },
+    };
+    const renderShown = (row: typeof taskRow) => renderToStaticMarkup(
+      <SidebarConversationsPlacementContext.Provider value={shown}>{row}</SidebarConversationsPlacementContext.Provider>,
+    );
+    try {
+      expect(renderShown(taskRow)).toContain('data-origin-mark="task"');
+      const fromBg = renderShown(<SessionRow {...rowProps} s={{ ...conv, session_id: "bg" }} showState={false} active={false} background="bg" />);
+      expect(fromBg).toContain('data-origin-mark="task"');
+      const explicitUser = renderShown(<SessionRow {...rowProps} s={{ ...conv, origin: "user" }} showState={false} active={false} taskChats={taskChats} />);
+      expect(explicitUser).not.toContain("data-origin-mark");
+    } finally {
+      writable.mockRestore();
+    }
   });
 });

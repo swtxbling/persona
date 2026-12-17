@@ -208,8 +208,8 @@ function makeSnapshot(overrides: UIPlacementBucket[] = [], opts?: { includePhase
     webEntry(NAV_CONVERSATION_DIRECTION_TODOS, "pinned"),
     webEntry(NAV_CONVERSATION_DIRECTION_DETAILS, "pinned"),
     webEntry(NAV_CONVERSATION_ROW_TODO_TAG, "pinned"),
-    webEntry(NAV_CONVERSATION_ROW_MACHINE, "pinned"),
-    webEntry(NAV_CONVERSATION_ROW_ORIGIN, "pinned"),
+    webEntry(NAV_CONVERSATION_ROW_MACHINE, "hidden"),
+    webEntry(NAV_CONVERSATION_ROW_ORIGIN, "hidden"),
     webEntry(NAV_CONVERSATION_ROW_TIMESTAMP, "pinned"),
     webEntry(NAV_CONVERSATION_ROW_SECONDARY_HINTS, "pinned"),
     webEntry(NAV_CONVERSATION_ROW_DIRECTION_BADGE, "hidden"),
@@ -562,7 +562,7 @@ describe("sidebar placement pure projections", () => {
     expect(reg.rowDisplay).toEqual({
       todoTag: false,
       directionBadge: false,
-      machineBadge: true,
+      machineBadge: false,
       originMark: false,
       timestamp: true,
       secondaryHints: false,
@@ -572,8 +572,31 @@ describe("sidebar placement pure projections", () => {
     const cmp = projectSidebarConversations(customized, "compact", 5);
     expect(cmp.showWaitingSection).toBe(true);
     expect(cmp.showDirectionDetails).toBe(true);
-    expect(cmp.rowDisplay.originMark).toBe(true);
+    expect(cmp.rowDisplay.originMark).toBe(false);
     expect(cmp.rowDisplay.directionBadge).toBe(false);
+  });
+
+  it("hides computer and source marks when no layout offers them, and honors scoped visibility", () => {
+    for (const layout of [undefined, makeSnapshot(), makeSnapshot([], { includePhase8: true })]) {
+      for (const size of ["regular", "compact"] as const) {
+        expect(projectSidebarConversations(layout, size).rowDisplay).toMatchObject({ machineBadge: false, originMark: false });
+      }
+    }
+
+    const optedIn = makeSnapshot([{
+      scope: uIPlacementScope("web:regular"), region_id: defaultConvBucket.region_id,
+      entries: [
+        { id: uIPlacementID(NAV_CONVERSATION_ROW_MACHINE), visibility: "pinned" },
+        { id: uIPlacementID(NAV_CONVERSATION_ROW_ORIGIN), visibility: "pinned" },
+      ],
+    }], { includePhase8: true });
+    expect(projectSidebarConversations(optedIn, "regular").rowDisplay).toMatchObject({ machineBadge: true, originMark: true });
+    expect(projectSidebarConversations(optedIn, "compact").rowDisplay).toMatchObject({ machineBadge: false, originMark: false });
+
+    // A Hub can adopt just a row binding on the first click. Do not lose the existing menu or New Chat.
+    const bucket = optedIn.layout.baseline.find((b) => b.region_id === defaultConvBucket.region_id)!;
+    bucket.entries = bucket.entries!.filter((entry) => entry.id === NAV_CONVERSATION_ROW_MACHINE);
+    expect(projectSidebarConversations(optedIn, "regular").actions).toEqual([NAV_CONVERSATION_DISPLAY, NAV_CONVERSATION_CREATE]);
   });
 
   it("keeps rowDisplay.directionBadge hidden by default across fresh install, upgraded unadopted, old Hub, and enables only when explicitly opted in", () => {
@@ -730,7 +753,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
   it("can reset row metadata on a hub that predates the direction badge", async () => {
     const snapshot = makeSnapshot([{
       scope: uIPlacementScope("web:regular"), region_id: defaultConvBucket.region_id,
-      entries: [{ id: uIPlacementID(NAV_CONVERSATION_ROW_MACHINE), visibility: "hidden" }],
+      entries: [{ id: uIPlacementID(NAV_CONVERSATION_ROW_MACHINE), visibility: "pinned" }],
     }], { includePhase8: true });
     for (const sheet of [snapshot.layout.baseline, snapshot.recommendation.baseline]) {
       const bucket = sheet.find((b) => b.region_id === SIDEBAR_CONVERSATIONS_REGION)!;
@@ -744,9 +767,10 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       .find((button) => button.textContent?.includes(t("sidebar-display.reset")))!;
     await act(async () => reset.click());
     expect(placementsState.patch.mock.lastCall![0].operations).toEqual([
-      NAV_CONVERSATION_ROW_TODO_TAG, NAV_CONVERSATION_ROW_MACHINE, NAV_CONVERSATION_ROW_ORIGIN,
-      NAV_CONVERSATION_ROW_TIMESTAMP, NAV_CONVERSATION_ROW_SECONDARY_HINTS,
-    ].map((id) => ({ op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id }, visibility: "pinned" })));
+      [NAV_CONVERSATION_ROW_MACHINE, "hidden"], [NAV_CONVERSATION_ROW_ORIGIN, "hidden"],
+      [NAV_CONVERSATION_ROW_TODO_TAG, "pinned"], [NAV_CONVERSATION_ROW_TIMESTAMP, "pinned"],
+      [NAV_CONVERSATION_ROW_SECONDARY_HINTS, "pinned"],
+    ].map(([id, visibility]) => ({ op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id }, visibility })));
   });
 
   it("adopts a newly offered row tag with its first edit, without clearing local preferences on conflict", async () => {
@@ -756,7 +780,8 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       .mockResolvedValueOnce({ status: "saved", revision: "rev-2" });
     localStorage.setItem("persona.sidebar-row-display", '{"todoTag":false}');
     await act(async () => root.render(<SidebarRowDisplayMenu anchor={host} onClose={() => {}} />));
-    const tag = document.body.querySelector<HTMLButtonElement>('[role="menuitemcheckbox"]')!;
+    const tag = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitemcheckbox"]')]
+      .find((button) => button.textContent?.includes(t("sidebar-display.todo_tag")))!;
     expect(tag.getAttribute("aria-checked")).toBe("true");
     await act(async () => tag.click());
     const target = { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_TODO_TAG };
@@ -769,6 +794,34 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(localStorage.getItem("persona.sidebar-row-display")).toBe('{"todoTag":false}');
     await act(async () => tag.click());
     expect(localStorage.getItem("persona.sidebar-row-display")).toBeNull();
+  });
+
+  it("clears a legacy computer preference equal to the default only after the hub saves it", async () => {
+    placementsState.value = makeSnapshot([], { includePhase8: true });
+    placementsState.patch.mockResolvedValueOnce({ status: "conflict", reason: "revision_conflict" })
+      .mockRejectedValueOnce(new Error("Connection lost"))
+      .mockResolvedValueOnce({ status: "saved", revision: "rev-2" });
+    const key = "persona.sidebar-row-display";
+    const legacy = '{"machineBadge":false,"timestamp":false}';
+    localStorage.setItem(key, legacy);
+
+    await act(async () => root.render(<SidebarRowDisplayMenu anchor={host} onClose={() => {}} />));
+    const machine = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitemcheckbox"]')]
+      .find((button) => button.textContent?.includes(t("sidebar-display.machine_badge")))!;
+    expect(machine.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => machine.click());
+    expect(localStorage.getItem(key)).toBe(legacy);
+    await act(async () => machine.click());
+    expect(localStorage.getItem(key)).toBe(legacy);
+    await act(async () => machine.click());
+    expect(localStorage.getItem(key)).toBe('{"timestamp":false}');
+    expect(placementsState.patch).toHaveBeenCalledTimes(3);
+    for (const [request] of placementsState.patch.mock.calls) {
+      expect(request.operations).toEqual([{
+        op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_MACHINE }, visibility: "pinned",
+      }]);
+    }
   });
 
   it("reads compact Studio settings, saves only their leaves, and falls back to local values on a read-only connection", async () => {
@@ -1183,7 +1236,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       { id: "leader-1", name: "Project Alpha", counts: { working: 1, needs_you: 1 }, running: true } as never,
     ]);
 
-    // 1. Default unadopted renders Pinned, Tag Groups, Waiting, and Recent sections plus row metadata.
+    // 1. The default still renders all four sections and the timestamp, but no computer or source marks.
     placementsState.value = makeSnapshot([], { includePhase8: true });
     await act(async () => {
       root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
@@ -1194,11 +1247,11 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_TAG_GROUPS}"]`)).not.toBeNull();
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_WAITING_SECTION}"]`)).not.toBeNull();
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_RECENT_SECTION}"]`)).not.toBeNull();
-    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_MACHINE}"]`)).not.toBeNull();
-    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_ORIGIN}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_MACHINE}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_ORIGIN}"]`)).toBeNull();
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_ROW_TIMESTAMP}"]`)).not.toBeNull();
 
-    // 2. Reordering Recent before Pinned, hiding Waiting & Tag Groups & row machine/origin/timestamp, and keeping View all chats visible when Recent is hidden.
+    // 2. Reorder Recent before Pinned and hide Waiting, Tag Groups and to-do marks without affecting time.
     placementsState.value = makeSnapshot(
       [
         {
@@ -1213,8 +1266,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
           entries: [
             { id: uIPlacementID(NAV_CONVERSATION_TAG_GROUPS), visibility: "hidden" },
             { id: uIPlacementID(NAV_CONVERSATION_WAITING_SECTION), visibility: "hidden" },
-            { id: uIPlacementID(NAV_CONVERSATION_ROW_MACHINE), visibility: "hidden" },
-            { id: uIPlacementID(NAV_CONVERSATION_ROW_ORIGIN), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_ROW_TODO_TAG), visibility: "hidden" },
           ],
         },
       ],
@@ -1237,7 +1289,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
 
     placementsState.patch.mockReset().mockResolvedValue({ status: "saved", revision: "rev-2" });
     act(() => {
-      setSidebarRowDisplayOption("machineBadge", false);
+      setSidebarRowDisplayOption("machineBadge", true);
       setSidebarRowDisplayOption("timestamp", false);
     });
     const displayBtn = host.querySelector<HTMLButtonElement>("[data-sidebar-row-display-btn]")!;
@@ -1265,10 +1317,10 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     const reset = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) => button.textContent?.includes(t("sidebar-display.reset")))!;
     await act(async () => reset.click());
     expect(placementsState.patch.mock.lastCall![0].operations).toEqual([
+      { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_MACHINE }, visibility: "hidden" },
+      { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_ORIGIN }, visibility: "hidden" },
       { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_TODO_TAG }, visibility: "pinned" },
       { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_DIRECTION_BADGE }, visibility: "hidden" },
-      { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_MACHINE }, visibility: "pinned" },
-      { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_ORIGIN }, visibility: "pinned" },
       { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_TIMESTAMP }, visibility: "pinned" },
       { op: "set_visibility", target: { region_id: SIDEBAR_CONVERSATIONS_REGION, id: NAV_CONVERSATION_ROW_SECONDARY_HINTS }, visibility: "pinned" },
     ]);

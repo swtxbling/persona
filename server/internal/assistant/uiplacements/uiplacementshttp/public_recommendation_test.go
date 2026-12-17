@@ -84,8 +84,8 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.conversation-pinned-section=pinned core/navigation.conversation-tag-groups=pinned
 			core/navigation.conversation-waiting-section=pinned core/navigation.conversation-recent-section=pinned
 			core/navigation.conversation-direction-todos=pinned core/navigation.conversation-direction-details=pinned
-			core/navigation.conversation-row-todo-tag=pinned core/navigation.conversation-row-machine=pinned
-			core/navigation.conversation-row-origin=pinned core/navigation.conversation-row-timestamp=pinned
+			core/navigation.conversation-row-todo-tag=pinned core/navigation.conversation-row-machine=hidden
+			core/navigation.conversation-row-origin=hidden core/navigation.conversation-row-timestamp=pinned
 			core/navigation.conversation-row-secondary-hints=pinned
 			core/navigation.conversation-row-direction-badge=hidden`},
 		{"core/navigation.sidebar-hover-card", `
@@ -150,6 +150,9 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			want := []string{"web"}
 			if entry.ID == "core/navigation.conversation-row-direction-badge" {
 				want = append(want, "android", "harmony", "ios", "macos")
+			}
+			if entry.ID == "core/navigation.conversation-row-origin" {
+				want = append(want, "ios")
 			}
 			if entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, want) {
 				t.Errorf("%s binding = %+v, want hosts %v", entry.ID, entry.Binding, want)

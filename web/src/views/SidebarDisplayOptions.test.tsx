@@ -221,13 +221,11 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     const recentRow = () => host.querySelector<HTMLAnchorElement>('a[href="/persona/recent-1"]')!;
     const trigger = () => host.querySelector<HTMLButtonElement>("[data-sidebar-row-display-btn]")!;
 
-    // Default untouched state matches main: machine capsules, fork/origin icons, timestamps, and direction hints all visible
-    expect(mainRow().querySelector("[data-execution-machine]")).not.toBeNull();
-    expect(leadRow().querySelector("[data-execution-machine]")).not.toBeNull();
-    expect(leadRow().querySelector('[data-origin-mark="spawned"]')).not.toBeNull();
+    // Extra marks are hidden by default; time and attention stay visible.
+    for (const row of [mainRow(), leadRow(), recentRow()]) {
+      expect(row.querySelector("[data-execution-machine], [data-origin-mark]")).toBeNull();
+    }
     expect(leadRow().textContent).toContain(t("sidebar.leader_needs_you", { count: 1 }));
-    expect(recentRow().querySelector("[data-execution-machine]")).not.toBeNull();
-    expect(recentRow().querySelector('[data-origin-mark="spawned"]')).not.toBeNull();
     expect(recentRow().querySelector("time")).not.toBeNull();
 
     // Accessible outer trigger button
@@ -243,24 +241,24 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     expect(menuCheckbox(t("sidebar-display.todo_tag"))!.getAttribute("aria-checked")).toBe("false");
     expect(JSON.parse(localStorage.getItem(ROW_DISPLAY_KEY)!)).toEqual({ todoTag: false });
 
-    // 1. Toggle Machine badge off independently
+    // The two options are first and can be changed independently without closing the menu.
     const machineItem = menuCheckbox(t("sidebar-display.machine_badge"))!;
-    expect(machineItem.getAttribute("aria-checked")).toBe("true");
+    const originItem = menuCheckbox(t("sidebar-display.origin_mark"))!;
+    expect([...document.querySelectorAll('[role="menuitemcheckbox"]')].slice(0, 2)).toEqual([machineItem, originItem]);
+    expect(machineItem.getAttribute("aria-checked")).toBe("false");
+    expect(originItem.getAttribute("aria-checked")).toBe("false");
     act(() => machineItem.click());
     await flush();
-    expect(menuCheckbox(t("sidebar-display.machine_badge"))!.getAttribute("aria-checked")).toBe("false");
-    expect(mainRow().querySelector("[data-execution-machine]")).toBeNull();
-    expect(leadRow().querySelector("[data-execution-machine]")).toBeNull();
-    expect(recentRow().querySelector("[data-execution-machine]")).toBeNull();
-    // Other metadata stays visible
-    expect(leadRow().querySelector('[data-origin-mark="spawned"]')).not.toBeNull();
-    expect(recentRow().querySelector("time")).not.toBeNull();
-
-    // 2. Toggle Fork / branch origin icon off independently
-    act(() => menuCheckbox(t("sidebar-display.origin_mark"))!.click());
+    expect(machineItem.getAttribute("aria-checked")).toBe("true");
+    for (const row of [mainRow(), leadRow(), recentRow()]) {
+      expect(row.querySelector("[data-execution-machine]")).not.toBeNull();
+      expect(row.querySelector("[data-origin-mark]")).toBeNull();
+    }
+    act(() => originItem.click());
     await flush();
-    expect(leadRow().querySelector('[data-origin-mark="spawned"]')).toBeNull();
-    expect(recentRow().querySelector('[data-origin-mark="spawned"]')).toBeNull();
+    expect(originItem.getAttribute("aria-checked")).toBe("true");
+    expect(leadRow().querySelector('[data-origin-mark="spawned"]')).not.toBeNull();
+    expect(recentRow().querySelector('[data-origin-mark="spawned"]')).not.toBeNull();
     expect(recentRow().querySelector("time")).not.toBeNull();
 
     // 3. Toggle Timestamp off independently
@@ -285,8 +283,8 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     act(() => root.unmount());
     root = createRoot(host);
     await mountSidebar();
-    expect(host.querySelector("[data-execution-machine]")).toBeNull();
-    expect(host.querySelector('[data-origin-mark="spawned"]')).toBeNull();
+    expect(host.querySelector("[data-execution-machine]")).not.toBeNull();
+    expect(host.querySelector('[data-origin-mark="spawned"]')).not.toBeNull();
     expect(host.querySelector<HTMLAnchorElement>('a[href="/persona/recent-1"]')?.querySelector("time")).toBeNull();
 
     // One-click Reset to defaults + Undo restores customized state
@@ -296,8 +294,8 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     act(() => resetBtn.click());
     await flush();
     expect(localStorage.getItem(ROW_DISPLAY_KEY)).toBeNull();
-    expect(leadRow().querySelector("[data-execution-machine]")).not.toBeNull();
-    expect(leadRow().querySelector('[data-origin-mark="spawned"]')).not.toBeNull();
+    expect(leadRow().querySelector("[data-execution-machine]")).toBeNull();
+    expect(leadRow().querySelector('[data-origin-mark="spawned"]')).toBeNull();
     expect(recentRow().querySelector("time")).not.toBeNull();
 
     const undoBtn = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find(
@@ -306,8 +304,8 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     expect(undoBtn).toBeDefined();
     act(() => undoBtn.click());
     await flush();
-    expect(host.querySelector("[data-execution-machine]")).toBeNull();
-    expect(host.querySelector('[data-origin-mark="spawned"]')).toBeNull();
+    expect(host.querySelector("[data-execution-machine]")).not.toBeNull();
+    expect(host.querySelector('[data-origin-mark="spawned"]')).not.toBeNull();
   });
 
   it("draws the Persona chats menu button as a ⌄ and shows the heading's fold chevron only on hover or when folded (#32810)", async () => {

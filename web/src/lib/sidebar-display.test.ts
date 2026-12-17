@@ -34,9 +34,9 @@ afterEach(() => {
 });
 
 describe("sidebar row display preferences", () => {
-  it("defaults to existing metadata enabled and directionBadge hidden without writing to localStorage", () => {
+  it("hides the computer name, fork icon and direction badge without writing to localStorage", () => {
     expect(getSidebarRowDisplay()).toEqual(DEFAULT_ROW_DISPLAY);
-    expect(getSidebarRowDisplay().directionBadge).toBe(false);
+    expect(getSidebarRowDisplay()).toMatchObject({ machineBadge: false, originMark: false, directionBadge: false });
     expect(isDefaultRowDisplay(getSidebarRowDisplay())).toBe(true);
     expect(localStorage.getItem(ROW_DISPLAY_KEY)).toBeNull();
   });
@@ -46,25 +46,25 @@ describe("sidebar row display preferences", () => {
     expect(getSidebarRowDisplay()).toEqual({
       todoTag: true,
       directionBadge: false,
-      machineBadge: false,
-      originMark: true,
+      machineBadge: true,
+      originMark: false,
       timestamp: true,
       secondaryHints: true,
     });
-    expect(localStorage.getItem(ROW_DISPLAY_KEY)).toBe('{"machineBadge":false}');
+    expect(localStorage.getItem(ROW_DISPLAY_KEY)).toBe('{"machineBadge":true}');
 
     toggleSidebarRowDisplayOption("directionBadge");
     expect(getSidebarRowDisplay().directionBadge).toBe(true);
-    expect(localStorage.getItem(ROW_DISPLAY_KEY)).toBe('{"directionBadge":true,"machineBadge":false}');
+    expect(localStorage.getItem(ROW_DISPLAY_KEY)).toBe('{"directionBadge":true,"machineBadge":true}');
 
-    setSidebarRowDisplayOption("originMark", false);
+    setSidebarRowDisplayOption("originMark", true);
     setSidebarRowDisplayOption("timestamp", false);
     setSidebarRowDisplayOption("secondaryHints", false);
     expect(getSidebarRowDisplay()).toEqual({
       todoTag: true,
       directionBadge: true,
-      machineBadge: false,
-      originMark: false,
+      machineBadge: true,
+      originMark: true,
       timestamp: false,
       secondaryHints: false,
     });
@@ -73,8 +73,8 @@ describe("sidebar row display preferences", () => {
     expect(before).toEqual({
       todoTag: true,
       directionBadge: true,
-      machineBadge: false,
-      originMark: false,
+      machineBadge: true,
+      originMark: true,
       timestamp: false,
       secondaryHints: false,
     });
@@ -88,11 +88,11 @@ describe("sidebar row display preferences", () => {
   it("recovers safely from corrupted storage values and syncs across tabs", () => {
     expect(parseRowDisplay("not-json")).toEqual(DEFAULT_ROW_DISPLAY);
     expect(parseRowDisplay("null")).toEqual(DEFAULT_ROW_DISPLAY);
-    expect(parseRowDisplay('{"machineBadge":"nope","directionBadge":"nope","originMark":false}')).toEqual({
+    expect(parseRowDisplay('{"machineBadge":"nope","directionBadge":"nope","originMark":true}')).toEqual({
       todoTag: true,
       directionBadge: false,
-      machineBadge: true,
-      originMark: false,
+      machineBadge: false,
+      originMark: true,
       timestamp: true,
       secondaryHints: true,
     });
@@ -102,7 +102,7 @@ describe("sidebar row display preferences", () => {
     window.dispatchEvent(new StorageEvent("storage", { key: ROW_DISPLAY_KEY }));
     expect(getSidebarRowDisplay().timestamp).toBe(false);
     expect(getSidebarRowDisplay().directionBadge).toBe(false);
-    expect(getSidebarRowDisplay().machineBadge).toBe(true);
+    expect(getSidebarRowDisplay().machineBadge).toBe(false);
 
     localStorage.clear();
     window.dispatchEvent(new StorageEvent("storage", { key: null }));

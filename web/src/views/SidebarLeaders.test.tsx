@@ -18,6 +18,7 @@ import { resetDirectionNames } from "../lib/direction-names";
 import type { Direction } from "../lib/direction-tree";
 import { chooseManager, resetManagerChoice, setRosterDefault } from "../lib/manager-choice";
 import { writeSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
+import { setSidebarRowDisplayOption } from "../lib/sidebar-display";
 import { setRecentCount } from "../lib/sidebar-recent";
 import { connect, refresh, reset, upsertSession } from "../lib/store";
 import type { Session } from "../lib/types";
@@ -403,12 +404,15 @@ describe("the leader conversations in the sidebar", () => {
       ];
     });
 
-    it("lists the newest 5 other chats by default, never the scheduled task's chat, with the Inbox chat's origin mark", async () => {
+    it("lists the newest 5 other chats, excludes scheduled chats, and shows the Inbox mark only on request", async () => {
       await renderSidebar();
       expect(rowIds()).toEqual(["lead-a", "lead-b", ...own.slice(0, 5)]);
       expect(rowIds()).not.toContain("task");
       expect(host.querySelector('a[href="/history"]')!.textContent).toContain(String(conversations.length));
       const mark = (id: string) => row(id).querySelector("[data-origin-mark]");
+      expect(mark("twin")).toBeNull();
+      act(() => setSidebarRowDisplayOption("originMark", true));
+      await flush();
       expect(mark("twin")?.getAttribute("data-origin-mark")).toBe("inbox");
       for (const id of ["newest", "wx", "mine"]) expect(mark(id), id).toBeNull();
     });

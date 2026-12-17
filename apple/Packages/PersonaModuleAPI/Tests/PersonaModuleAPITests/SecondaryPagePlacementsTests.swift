@@ -8,8 +8,12 @@ struct SecondaryPagePlacementsTests {
         let regular = SecondaryPlacementRegion.registrations(on: .iPad)
         #expect(compact.map(\.id) == regular.map(\.id))
         #expect(compact.map(\.entries) == regular.map(\.entries))
-        #expect(compact.map { $0.entries.count } == [1, 6, 5, 2, 3, 9, 13, 8, 1, 8, 10, 6, 6, 2])
-        #expect(Set(compact.flatMap(\.entries)).count == 80)
+        #expect(compact.map { $0.entries.count } == [2, 6, 5, 2, 3, 9, 13, 8, 1, 8, 10, 6, 6, 2])
+        #expect(Set(compact.flatMap(\.entries)).count == 81)
+        #expect(compact.first { $0.id == SecondaryPlacementRegion.sidebarConversations.id }?.entries == [
+            SidebarConversationPlacement.directionBadge.id, SidebarConversationPlacement.originMark.id,
+        ])
+        #expect(!compact.flatMap(\.entries).contains(UIPlacementID("core/navigation.conversation-row-machine")))
 
         let mac = SecondaryPlacementRegion.registrations(on: .mac)
         #expect(mac.map(\.id) == [SecondaryPlacementRegion.sidebarConversations.id,
@@ -44,6 +48,39 @@ struct SecondaryPagePlacementsTests {
         #expect(!badge.shows(in: projection([baseline])))
         #expect(badge.shows(in: projection([baseline], choice: .pinned)))
         #expect(!badge.shows(in: projection([baseline], choice: .hidden)))
+    }
+
+    @Test(arguments: [AppleUIPlacementScope.iPhone, .iPad])
+    func originMarkRequiresAnExplicitChoiceForThisIOSScope(_ scope: AppleUIPlacementScope) throws {
+        let mark = SidebarConversationPlacement.originMark
+        let region = try #require(SecondaryPlacementRegion.registrations(on: scope).first { $0.id == SidebarConversationPlacement.region.id })
+        let recommendation = UIPlacementBucket(scope: .init("global"), regionId: region.id, entries: [
+            .init(id: mark.id, binding: .init(hosts: ["web", "ios"]), visibility: .hidden),
+        ])
+        let oldRecommendation = UIPlacementBucket(scope: .init("global"), regionId: region.id, entries: [
+            .init(id: mark.id, binding: .init(hosts: ["web"]), visibility: .pinned),
+        ])
+        let accepted = UIPlacementBucket(scope: .init("global"), regionId: region.id, entries: [
+            .init(id: mark.id, binding: .init(hosts: ["web", "ios"]), visibility: .pinned),
+        ])
+        let otherScope: AppleUIPlacementScope = scope == .iPhone ? .iPad : .iPhone
+        func projection(_ choice: UIPlacementVisibility? = nil, on device: AppleUIPlacementScope? = nil,
+                        recommended: UIPlacementBucket) -> UIPlacementProjection {
+            let overrides = choice.map {
+                [UIPlacementBucket(scope: .init((device ?? scope).rawValue), regionId: region.id,
+                                   entries: [.init(id: mark.id, visibility: $0)])]
+            } ?? []
+            return UIPlacementProjection(layout: .init(baseline: [accepted], overrides: overrides),
+                                         recommendation: .init(baseline: [recommended]), scope: scope, region: region)
+        }
+        #expect(mark.defaultVisibility(on: scope) == .hidden)
+        #expect(!mark.shows(in: nil))
+        #expect(!mark.shows(in: projection(recommended: recommendation)))
+        #expect(!mark.shows(in: projection(.pinned, recommended: oldRecommendation)))
+        #expect(!mark.shows(in: projection(.pinned, on: otherScope, recommended: recommendation)))
+        #expect(mark.shows(in: projection(.pinned, recommended: recommendation)))
+        #expect(!mark.shows(in: projection(.hidden, recommended: recommendation)))
+        #expect(!mark.shows(in: projection(.more, recommended: recommendation)))
     }
 
     @Test func renderingUsesTheDeviceChoiceOnlyWhenTheRegionAndHostMatch() throws {

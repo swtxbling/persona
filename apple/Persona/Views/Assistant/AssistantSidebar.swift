@@ -1,5 +1,6 @@
 import BeautifulUI
 import PersonaKit
+import PersonaModuleAPI
 import SwiftUI
 import UIKit
 import PersonaWire
@@ -2571,7 +2572,8 @@ extension AssistantSidebar {
                 if directionMarkVisible {
                     DirectionRowIndicator(tinted: selected)
                 }
-                ConversationSourceMark(source: source, channels: s.channels, opener: opener) // what opened it, or its latest message's channel
+                ConversationSourceMark(source: source, channels: s.channels, opener: opener,
+                                       visible: ConversationOriginDisplay.showsMark(in: model))
                 Spacer(minLength: Theme.Space.xs)
                 // What waits on you under a direction ("N need you", #4331); what runs is the mark after it (#6626).
                 if let conversationCounts {
@@ -2636,6 +2638,9 @@ extension AssistantSidebar {
             }
             if !kept, let among { ConversationOrderMenu(id: s.sessionID, shown: among) }
             if !kept, let leaderOrder { LeaderOrderMenu(id: s.sessionID, shown: leaderOrder) }
+            if let reader = ConversationOriginDisplay.editableReader(in: model) {
+                ConversationOriginDisplay.toggle(in: model, reader: reader)
+            }
             Button {
                 UIPasteboard.general.string = s.sessionID
                 model.toast = Toast(String(localized: "Session ID Copied"), style: .success)
@@ -3286,6 +3291,43 @@ nonisolated enum AssistantSidebarSearch {
             $0.title.range(of: q, options: opts) != nil || ($0.lastText ?? "").range(of: q, options: opts) != nil
                 || (names[$0.sessionID] ?? "").range(of: q, options: opts) != nil
         }
+    }
+}
+
+/// One device-scope choice shared by the sidebar and All Chats. Other Apple hosts keep their native rows.
+enum ConversationOriginDisplay {
+    private static let action = SidebarConversationPlacement.originMark
+    private static let region = SidebarConversationPlacement.region.id
+
+    static func showsMark(in model: AppModel) -> Bool {
+        #if os(iOS)
+        return action.shows(in: model.hub?.sidebarShellPlacements.sidebar)
+        #else
+        return true
+        #endif
+    }
+
+    static func editableReader(in model: AppModel) -> UIPlacementReader? {
+        #if os(iOS)
+        guard let reader = model.hub?.uiPlacementEditor else { return nil }
+        let editor = reader.editor(for: action.id, in: region)
+        guard editor.status == .ready || editor.status == .saving,
+              editor.visibilities.contains(.pinned), editor.visibilities.contains(.hidden) else { return nil }
+        return reader
+        #else
+        return nil
+        #endif
+    }
+
+    static func toggle(in model: AppModel, reader: UIPlacementReader) -> some View {
+        conversationDisplayOption(String(localized: "Show Chat Source Icons"), isOn: { showsMark(in: model) }, save: { shown in
+            guard model.hub?.uiPlacementEditor === reader else { return }
+            await reader.edit(.setVisibility(shown ? .pinned : .hidden), entry: action.id, in: region)
+            if model.hub?.uiPlacementEditor === reader, reader.editor(for: action.id, in: region).feedback != nil {
+                model.toast = Toast(String(localized: "Couldn't save it. Try again."), style: .error)
+            }
+        }, id: "conversation-origin-mark-toggle")
+        .disabled(reader.editor(for: action.id, in: region).status != .ready)
     }
 }
 

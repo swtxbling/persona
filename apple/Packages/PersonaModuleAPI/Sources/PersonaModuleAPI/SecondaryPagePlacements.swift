@@ -76,10 +76,11 @@ public enum SecondaryPlacementRegion: String, CaseIterable, Sendable {
 
 public enum SidebarConversationPlacement: String, CaseIterable, SecondaryPlacementAction {
     case directionBadge = "core/navigation.conversation-row-direction-badge"
+    case originMark = "core/navigation.conversation-row-origin"
 
     public static let region = SecondaryPlacementRegion.sidebarConversations
     public var defaultVisibility: UIPlacementVisibility { .hidden }
-    public var isHostedOnMac: Bool { true }
+    public var isHostedOnMac: Bool { self == .directionBadge }
 
     public func shows(in projection: UIPlacementProjection?) -> Bool {
         visibility(in: projection, native: defaultVisibility) == .pinned

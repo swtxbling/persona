@@ -105,8 +105,8 @@ export const sidebarConversationsPlacementBinding = {
     [NAV_CONVERSATION_DIRECTION_TODOS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [NAV_CONVERSATION_DIRECTION_DETAILS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [NAV_CONVERSATION_ROW_TODO_TAG]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    [NAV_CONVERSATION_ROW_MACHINE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    [NAV_CONVERSATION_ROW_ORIGIN]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [NAV_CONVERSATION_ROW_MACHINE]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    [NAV_CONVERSATION_ROW_ORIGIN]: { defaultVisibility: "hidden" as UIPlacementVisibility },
     [NAV_CONVERSATION_ROW_TIMESTAMP]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [NAV_CONVERSATION_ROW_SECONDARY_HINTS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [NAV_CONVERSATION_ROW_DIRECTION_BADGE]: { defaultVisibility: "hidden" as UIPlacementVisibility },
@@ -355,8 +355,19 @@ export function projectSidebarConversations(
     if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
     visById.set(entry.id, entry.visibility);
   }
+  // A first row edit can adopt only its binding. Keep the sidebar actions this Hub still offers by
+  // default in their shipped slots, without adopting them or overwriting any saved visibility.
   const actions = orderPlacementGroup(CONVERSATION_ACTION_IDS, visById)
     .filter((id) => visById.has(id) && visById.get(id) !== "hidden");
+  const defaultActions = placements?.recommendation.baseline.find(
+    (item) => item.scope === "global" && item.region_id === SIDEBAR_CONVERSATIONS_REGION,
+  );
+  CONVERSATION_ACTION_IDS.forEach((id, index) => {
+    if (!visById.has(id) && defaultActions?.entries?.some((entry) =>
+      entry.id === id && entry.binding?.hosts.includes("web") && entry.visibility === "pinned")) {
+      actions.splice(index, 0, id);
+    }
+  });
   const sectionOrder = orderPlacementGroup(CONVERSATION_SECTION_IDS, visById)
     .filter((id) => visById.get(id) !== "hidden");
 
@@ -384,8 +395,8 @@ export function projectSidebarConversations(
     rowDisplay: {
       todoTag: on(NAV_CONVERSATION_ROW_TODO_TAG),
       directionBadge: pinnedOnly(NAV_CONVERSATION_ROW_DIRECTION_BADGE),
-      machineBadge: on(NAV_CONVERSATION_ROW_MACHINE),
-      originMark: on(NAV_CONVERSATION_ROW_ORIGIN),
+      machineBadge: pinnedOnly(NAV_CONVERSATION_ROW_MACHINE),
+      originMark: pinnedOnly(NAV_CONVERSATION_ROW_ORIGIN),
       timestamp: on(NAV_CONVERSATION_ROW_TIMESTAMP),
       secondaryHints: on(NAV_CONVERSATION_ROW_SECONDARY_HINTS),
     },

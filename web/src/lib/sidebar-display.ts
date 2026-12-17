@@ -1,6 +1,6 @@
 // Local display preferences for the Web sidebar (#27527):
 // 1. Per-row metadata visibility on Persona chats & pinned direction rows (machine badge, fork/origin icon, timestamp,
-//    and secondary status/count hints). Only the direction badge starts hidden.
+//    and secondary status/count hints). Computer names, origin icons, and direction badges start hidden.
 // 2. Per-entry visibility for primary navigation and More pages (built-in optional pages and installed extension
 //    nav_page entries), chosen in Settings › Appearance (views/settings/SidebarNavVisibility.tsx). Core recovery entries
 //    (Settings) are protected from being hidden; hiding only removes the sidebar/More entry while keeping direct routes
@@ -34,8 +34,8 @@ export type SidebarRowDisplayPrefs = {
 export const DEFAULT_ROW_DISPLAY: SidebarRowDisplayPrefs = Object.freeze({
   todoTag: true,
   directionBadge: false,
-  machineBadge: true,
-  originMark: true,
+  machineBadge: false,
+  originMark: false,
   timestamp: true,
   secondaryHints: true,
 });

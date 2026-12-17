@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 import { setConversationTopicsBarShown, useConversationTopicsBarShown } from "../lib/conversation-topics-bar";
-import { DEFAULT_ROW_DISPLAY, setSidebarRowDisplayOption, type SidebarRowDisplayKey } from "../lib/sidebar-display";
+import { DEFAULT_ROW_DISPLAY, getSidebarRowDisplay, restoreSidebarRowDisplay, type SidebarRowDisplayKey } from "../lib/sidebar-display";
 import { RECENT_COUNTS, RECENT_DEFAULT, setRecentCount, useRecentCount } from "../lib/sidebar-recent";
 import { sidebarUsageMode } from "../lib/sidebar-usage";
 import { setSidebarUsageMode } from "../lib/sidebar-usage-settings";
@@ -25,10 +25,10 @@ export const SIDEBAR_ROW_META_DESCRIPTORS: readonly {
   labelKey: string;
   icon: IconName;
 }[] = [
-  { key: "todoTag", placementId: NAV_CONVERSATION_ROW_TODO_TAG, labelKey: "sidebar-display.todo_tag", icon: "checklist" },
-  { key: "directionBadge", placementId: NAV_CONVERSATION_ROW_DIRECTION_BADGE, labelKey: "sidebar-display.direction_badge", icon: "target" },
   { key: "machineBadge", placementId: NAV_CONVERSATION_ROW_MACHINE, labelKey: "sidebar-display.machine_badge", icon: "machine" },
   { key: "originMark", placementId: NAV_CONVERSATION_ROW_ORIGIN, labelKey: "sidebar-display.origin_mark", icon: "fork" },
+  { key: "todoTag", placementId: NAV_CONVERSATION_ROW_TODO_TAG, labelKey: "sidebar-display.todo_tag", icon: "checklist" },
+  { key: "directionBadge", placementId: NAV_CONVERSATION_ROW_DIRECTION_BADGE, labelKey: "sidebar-display.direction_badge", icon: "target" },
   { key: "timestamp", placementId: NAV_CONVERSATION_ROW_TIMESTAMP, labelKey: "sidebar-display.timestamp", icon: "clock" },
   { key: "secondaryHints", placementId: NAV_CONVERSATION_ROW_SECONDARY_HINTS, labelKey: "sidebar-display.secondary_hints", icon: "info" },
 ];
@@ -67,7 +67,8 @@ export function clearLegacyDisplayPrefs(operations: readonly UIPlacementEdit[]) 
     } else if (edit.op === "set_visibility" || (edit.op === "clear_override" && edit.leaf === "visibility")) {
       const id = edit.target.id;
       const row = SIDEBAR_ROW_META_DESCRIPTORS.find((row) => row.placementId === id);
-      if (row) setSidebarRowDisplayOption(row.key, DEFAULT_ROW_DISPLAY[row.key]);
+      // Rewrite stored preferences even if the old explicit value now equals the new default.
+      if (row) restoreSidebarRowDisplay({ ...getSidebarRowDisplay(), [row.key]: DEFAULT_ROW_DISPLAY[row.key] });
       if (id === CONVERSATION_TOPICS_BAR) setConversationTopicsBarShown(false);
       if (id === NAV_SIDEBAR_USAGE && sidebarUsageMode() === "off") setSidebarUsageMode("attention");
     }

@@ -552,14 +552,17 @@ struct ConversationSourceMark: View {
     var channels: [String]?
     /// The extension that opened it (`ConversationOpener.of`), whose own icon the mark draws once it can (#10358).
     var opener: ConversationOpener? = nil
+    var visible: Bool
 
     var body: some View {
-        if let source {
-            AutoSourceMark(source: source, opener: opener)
-                .accessibilityElement()
-                .accessibilityLabel(source.markLabel(opener: OpenerIcons.shared.name(for: opener, source: source)))
-        } else {
-            ConversationChannelMark(ids: channels)
+        if visible {
+            if let source {
+                AutoSourceMark(source: source, opener: opener)
+                    .accessibilityElement()
+                    .accessibilityLabel(source.markLabel(opener: OpenerIcons.shared.name(for: opener, source: source)))
+            } else {
+                ConversationChannelMark(ids: channels)
+            }
         }
     }
 }
@@ -572,12 +575,15 @@ struct AutoSourceMark: View {
     var source: AutoConversationSource
     var side: CGFloat = Theme.Size.markS
     var opener: ConversationOpener? = nil
+    var visible = true
 
     var body: some View {
-        if let opener {
-            OpenerMark(opener: opener, brand: source.brand, side: side) { origin }
-        } else {
-            origin
+        if visible {
+            if let opener {
+                OpenerMark(opener: opener, brand: source.brand, side: side) { origin }
+            } else {
+                origin
+            }
         }
     }
 

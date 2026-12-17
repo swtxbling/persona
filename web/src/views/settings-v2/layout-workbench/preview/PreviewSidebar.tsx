@@ -3,7 +3,6 @@ import { useMemo, useState, type CSSProperties } from "react";
 import { t } from "../../../../i18n";
 import { ApiError } from "../../../../lib/api";
 import {
-  isDefaultRowDisplay,
   isProtectedNavPage,
   resetSidebarRowDisplay,
   restoreSidebarRowDisplay,
@@ -19,6 +18,7 @@ import {
 import { conversationPinsOrthogonal } from "../../../../lib/assistant-conversation-pins";
 import { hasSidebarVisibility, patchSidebarVisibility } from "../../../../lib/start-page";
 import { useStore } from "../../../../lib/store";
+import { usePublicUIPlacementsReadOnly } from "../../../../lib/ui-placements-client";
 import { IconButton, Menu, SidebarFoldChevron, cx, toast, useMenu } from "../../../../ui/atoms";
 import { Icon } from "../../../../ui/icons";
 import type { PageArrangement } from "../../../SidebarPageList";
@@ -27,6 +27,8 @@ import {
   CONVERSATION_ACTION_IDS,
   CONVERSATION_SECTION_IDS,
   DEFAULT_SIDEBAR_CONVERSATION_INDENT,
+  NAV_CONVERSATION_ROW_MACHINE,
+  NAV_CONVERSATION_ROW_ORIGIN,
   NAV_FULLSCREEN,
   NAV_OPEN_SPLIT,
   NAV_SEARCH_CHATS,
@@ -94,6 +96,7 @@ export function PreviewSidebar({
   const allSidebarPages = useAllSidebarPages();
   const localHiddenPages = useHiddenNavPages();
   const localRowDisplay = useSidebarRowDisplay();
+  const placementsReadOnly = usePublicUIPlacementsReadOnly();
   const sharedOmittedPages = useSidebarOmitted();
   const sidebarVisibilitySupported = useStore((s) => hasSidebarVisibility(s.features));
   const orthogonalPins = useStore((s) => conversationPinsOrthogonal(s.assistant));
@@ -195,19 +198,21 @@ export function PreviewSidebar({
   const sidebarCompact = sidebarHeaderRegion.variant === "compact";
   const pickItem = createPickItem(onSelectItem);
   const shown = (entry: ReturnType<typeof entryOf>) => isEntryShown(entry, showHidden);
+  const isOptionalRowMark = (entry: ReturnType<typeof entryOf>) =>
+    entry?.item.id === NAV_CONVERSATION_ROW_MACHINE || entry?.item.id === NAV_CONVERSATION_ROW_ORIGIN;
+  const rowMetaVisible = (entry: ReturnType<typeof entryOf>, localAllowed: boolean) =>
+    isOptionalRowMark(entry)
+      ? (placementsReadOnly ? localAllowed : entry?.visibility === "pinned")
+      : entry?.visibility !== "hidden" && localAllowed;
   const shownRowMeta = (entry: ReturnType<typeof entryOf>, localAllowed: boolean) =>
-    Boolean(entry && ((entry.visibility !== "hidden" && localAllowed) || showHidden));
+    Boolean(entry && (rowMetaVisible(entry, localAllowed) || showHidden));
   const ghostRowMeta = (entry: ReturnType<typeof entryOf>, localAllowed: boolean) =>
-    Boolean(showHidden && (entry?.visibility === "hidden" || !localAllowed));
+    showHidden && !rowMetaVisible(entry, localAllowed);
   const localMaskedRowMeta = (entry: ReturnType<typeof entryOf>, localAllowed: boolean) =>
-    Boolean(entry && entry.visibility !== "hidden" && !localAllowed);
+    Boolean(entry && !isOptionalRowMark(entry) && entry.visibility !== "hidden" && !localAllowed);
 
-  const localRowMaskCount = isDefaultRowDisplay(localRowDisplay)
-    ? 0
-    : (localRowDisplay.machineBadge ? 0 : 1) +
-      (localRowDisplay.originMark ? 0 : 1) +
-      (localRowDisplay.timestamp ? 0 : 1) +
-      (localRowDisplay.secondaryHints ? 0 : 1);
+  // A mark that starts hidden is not a browser-only mask of a shown control.
+  const localRowMaskCount = Number(!localRowDisplay.timestamp) + Number(!localRowDisplay.secondaryHints);
 
   const rawHeaderBarEntries = sidebarHeaderRegion.items.filter((entry) => {
     const id = entry.item.id;

@@ -12,7 +12,7 @@ import { AgyAcpClient } from '../lib/acp.js'
 import { cleanUserText, stepsToItems, toPersonaId } from '../lib/map.js'
 import { createQueuedInputs } from '../lib/queued-inputs.js'
 import { buildPromptBlocks, comparablePromptText, createPromptRetries, PromptSession } from '../lib/prompt-session.js'
-import { createAgyRuntime } from '../lib/runtime.js'
+import { createAgyRuntime } from './fast-timing.mjs'
 
 const FAKE_REWIND = fileURLToPath(new URL('./fake-acp-rewind.mjs', import.meta.url))
 
@@ -5579,19 +5579,23 @@ test('a long queue behind a channel_required head is refused at once with one tu
   await until('warmup settled', () => n2.last('runtime.sessions')?.sessions.find((s) => s.session_id === toPersonaId(warmupRaw))?.status !== 'working', SLOW)
 
   // The head waits in setup while 120 inputs without a channel queue behind it, then one that brings its channel.
+  // A 121-item backlog drains through the fake process and file-backed queue; under a busy 4-CPU runner the default
+  // 30 s RPC deadline can expire before the drain finishes, so give this deliberately large backlog a wide deadline.
+  const sendBacklog = (params) => n2.peer.call('session.send', params, { timeoutMs: 120_000 })
+  const BACKLOG_SLOW = 60_000
   blockStamp = true
   const credGate = rt2._checkCredentials(true)
   await stampEntered
-  const head = n2.peer.call('session.send', { session_id: first.pid, text: 'head, no channel', assistant: true, client_msg_id: 'cmsg-backlog-head' })
+  const head = sendBacklog({ session_id: first.pid, text: 'head, no channel', assistant: true, client_msg_id: 'cmsg-backlog-head' })
   const backlog = []
   for (let i = 0; i < 120; i++) {
-    backlog.push(n2.peer.call('session.send', { session_id: first.pid, text: `backlog ${i}`, assistant: true, client_msg_id: `cmsg-backlog-${i}` })
+    backlog.push(sendBacklog({ session_id: first.pid, text: `backlog ${i}`, assistant: true, client_msg_id: `cmsg-backlog-${i}` })
       .then((value) => value, (error) => error))
   }
-  const withChannel = n2.peer.call('session.send', { session_id: first.pid, text: 'brings its channel', assistant: true, channel: savedChannel, client_msg_id: 'cmsg-backlog-channel' })
+  const withChannel = sendBacklog({ session_id: first.pid, text: 'brings its channel', assistant: true, channel: savedChannel, client_msg_id: 'cmsg-backlog-channel' })
     .then((value) => value, (error) => error)
   await until('the whole backlog queued behind the head', () =>
-    (n2.last('runtime.sessions')?.sessions.find((s) => s.session_id === first.pid)?.queued?.length ?? 0) >= 121, SLOW)
+    (n2.last('runtime.sessions')?.sessions.find((s) => s.session_id === first.pid)?.queued?.length ?? 0) >= 121, BACKLOG_SLOW)
   blockStamp = false
   releaseStamp()
   await credGate
@@ -5602,13 +5606,13 @@ test('a long queue behind a channel_required head is refused at once with one tu
   }
 
   await until('the input with its channel reached ACP', () =>
-    first.calls().some((c) => c.method === 'session/prompt' && c.params?.sessionId === SESSION && JSON.stringify(c.params?.prompt).includes('brings its channel')), SLOW)
+    first.calls().some((c) => c.method === 'session/prompt' && c.params?.sessionId === SESSION && JSON.stringify(c.params?.prompt).includes('brings its channel')), BACKLOG_SLOW)
   first.pushUpdate({ sessionId: SESSION, sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
   first.pushUpdate({ sessionId: SESSION, end: true })
   await until('the queue is empty and the session idle', () => {
     const row = n2.last('runtime.sessions')?.sessions.find((s) => s.session_id === first.pid)
     return row && row.status !== 'working' && !(row.queued?.length)
-  }, SLOW)
+  }, BACKLOG_SLOW)
   const answer = await withChannel
   assert.ok(!refused(answer), `the input with its channel is not refused: ${JSON.stringify(answer)}`)
 

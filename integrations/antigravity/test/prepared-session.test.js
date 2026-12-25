@@ -63,7 +63,14 @@ async function fixture(t, runtimeOptions = {}) {
 
 test('managed Assistant mounts Persona MCP only after returning the prepared conversation id', async (t) => {
   const f = await fixture(t, { verifyPersonaMcp: true })
-  const { node } = await f.launch()
+  const { node } = await f.launch({
+    // The fake agy never starts the Persona proxy; keep the bounded reconnect rounds but remove real waits.
+    mcpReceiptWaitMs: 50,
+    mcpReceiptPollMs: 5,
+    mcpDiscoveryBackoffMs: [0, 0, 0],
+    mcpPreloadTimeoutBackoffMs: [0, 0, 0, 0, 0],
+    mcpPreloadRecoveryBudgetMs: 30_000,
+  })
   const { session_id: id } = (await f.prepare(node, { assistant: true })).session
   const allocated = f.calls().filter(({ method }) => method === 'session/new' || method === 'session/resume')
   assert.deepEqual(allocated.map(({ method }) => method), ['session/new'])

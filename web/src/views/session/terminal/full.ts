@@ -634,7 +634,8 @@ export class FullFeed {
     const status = endStatus(end);
     const note = endText(end);
     this.id = "";
-    this.writer?.reset();
+    // Flush queued tail output before the end line: finish retires the ack generation, so no late callback acks it.
+    this.writer?.finish();
     this.ack?.dispose();
     this.ack = null;
     this.term?.write(dimLine(note));

@@ -93,6 +93,80 @@ describe("Full view frame writer", () => {
     expect(h.onParsed).not.toHaveBeenCalled();
   });
 
+  it("finish writes queued tail chunks in order before the end marker and never acknowledges them", () => {
+    const h = harness();
+    h.writer.push(bytes("head")); // first batch is still parsing
+    h.writer.push(bytes("tail-1")); // queued behind it, below the watermark
+    h.writer.push(bytes("tail-2")); // more queued blocks
+    expect(h.writes).toHaveLength(1);
+
+    h.writer.finish();
+    expect(h.writes).toHaveLength(2);
+    expect(Array.from(h.writes[1]!)).toEqual([...bytes("tail-1tail-2")]); // order preserved
+    expect(h.writer.queuedBytes).toBe(0);
+
+    h.finish(); // the in-flight batch parsed after the end
+    h.finish(); // the flushed tail batch parsed after the end
+    expect(h.onParsed).not.toHaveBeenCalled(); // neither callback may ack
+  });
+
+  it("finish drains the whole queue in bounded batches", () => {
+    const h = harness(1024 * 1024); // keep the backlog below the watermark until finish forces the drain
+    h.writer.push(bytes("a".repeat(300 * 1024)));
+    h.writer.push(bytes("b".repeat(300 * 1024)));
+    expect(h.writes).toHaveLength(1);
+    h.writer.finish();
+    // The first write took 256 KiB; finish flushes the 344 KiB backlog as two bounded batches.
+    expect(h.writes).toHaveLength(3);
+    expect(h.writes[0]!.length).toBe(256 * 1024);
+    expect(h.writes[1]!.length).toBe(256 * 1024);
+    expect(h.writes[2]!.length).toBe(88 * 1024);
+    expect(h.writer.queuedBytes).toBe(0);
+    for (const cb of h.callbacks.splice(0)) cb();
+    expect(h.onParsed).not.toHaveBeenCalled();
+  });
+
+  it("reset after finish drops late callbacks and lets the next connection acknowledge again", () => {
+    const h = harness();
+    h.writer.push(bytes("a"));
+    h.writer.push(bytes("b"));
+    h.writer.finish();
+    h.writer.reset();
+    while (h.callbacks.length) h.finish(); // stale callbacks from the ended epoch
+
+    h.writer.push(bytes("c"));
+    h.finish();
+    expect(h.onParsed).toHaveBeenCalledTimes(1);
+    expect(h.onParsed).toHaveBeenCalledWith(1);
+  });
+
+  it("allows a replacement stream to acknowledge after finish without a reset", () => {
+    const h = harness();
+    h.writer.push(bytes("old-1"));
+    h.writer.push(bytes("old-2"));
+    h.writer.finish();
+    h.finish(); // in-flight batch retired by the generation bump
+    h.finish(); // drained tail, never acknowledged
+    expect(h.onParsed).not.toHaveBeenCalled();
+
+    // A replacement view can reuse the writer without an explicit reset (hello/resize reopen).
+    h.writer.push(bytes("new"));
+    h.finish();
+    expect(h.onParsed).toHaveBeenCalledTimes(1);
+    expect(h.onParsed).toHaveBeenCalledWith(3);
+  });
+
+  it("dispose after finish is safe and never acknowledges the flushed tail", () => {
+    const h = harness();
+    h.writer.push(bytes("a"));
+    h.writer.push(bytes("b"));
+    h.writer.finish();
+    h.writer.dispose();
+    while (h.callbacks.length) h.finish();
+    expect(h.writer.queuedBytes).toBe(0);
+    expect(h.onParsed).not.toHaveBeenCalled();
+  });
+
   it("reset drops queued bytes and ignores late callbacks without double counting", () => {
     const h = harness();
     h.writer.push(bytes("aaaa")); // write 1 in flight

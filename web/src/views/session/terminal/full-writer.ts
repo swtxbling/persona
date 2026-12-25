@@ -9,7 +9,8 @@
  *
  * The acknowledgement contract is unchanged: a batch is counted exactly once, in its write callback (xterm has then
  * parsed it), and `reset`/`dispose` invalidate pending bytes and late callbacks so a view switch or reconnect can
- * never count bytes it discarded or count the same batch twice.
+ * never count bytes it discarded or count the same batch twice. `finish` is the stream-end variant: it writes the
+ * queued tail instead of dropping it, but retires the ack generation first so none of those bytes are acknowledged.
  */
 
 export interface FullFrameWriteSink {
@@ -58,6 +59,22 @@ export class FullFrameWriter {
     this.pump();
   }
 
+  /**
+   * Drain the queued frames when the stream ends, so every tail block reaches xterm before the end marker.
+   * The ack generation is retired first: the batch still parsing is detached, and the batches flushed here are
+   * marked non-acknowledgeable, so none of their callbacks confirm bytes after the end. The writes are enqueued in
+   * order, so xterm renders them before the caller's end line. The writer stays usable for a replacement view that
+   * opens without a reset (hub hello or a resize); explicit close, reconnect, hello-reset and dispose still call
+   * `reset` to discard the old connection's buffer.
+   */
+  finish(): void {
+    if (this.disposed) return;
+    this.generation++;
+    // The retired in-flight callback will no longer settle this counter; the forced drain starts with none counted.
+    this.inFlight = 0;
+    this.pump(true, false);
+  }
+
   /** Drop everything not yet handed to xterm and detach the callbacks of batches still parsing. */
   reset(): void {
     this.generation++;
@@ -71,11 +88,16 @@ export class FullFrameWriter {
     this.reset();
   }
 
-  private pump(): void {
+  /**
+   * @param force drain the queue regardless of the watermark (stream end).
+   * @param acknowledge whether these writes may call `onParsed`; false for the end drain.
+   */
+  private pump(force = false, acknowledge = true): void {
     if (this.disposed) return;
     // With nothing in flight, drain everything (split by the batch cap). With a write parsing, only pipeline once the
     // pending backlog reaches the watermark; otherwise the next write waits for the parse callback and coalesces.
-    while (this.pending.length && (this.inFlight === 0 || this.pendingBytes >= this.watermarkBytes)) {
+    // `force` (stream end) drains the queue regardless of the watermark and the batch already parsing.
+    while (this.pending.length && (force || this.inFlight === 0 || this.pendingBytes >= this.watermarkBytes)) {
       const batch = this.takeBatch();
       if (batch.length === 0) break;
       const generation = this.generation;
@@ -83,7 +105,7 @@ export class FullFrameWriter {
       this.sink.write(batch, () => {
         if (this.disposed || generation !== this.generation) return;
         this.inFlight = Math.max(0, this.inFlight - 1);
-        this.sink.onParsed?.(batch.length);
+        if (acknowledge) this.sink.onParsed?.(batch.length);
         this.pump();
       });
     }

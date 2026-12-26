@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -381,5 +382,427 @@ func TestAuthHTTPIsShallowCopyWithoutMutatingSharedClient(t *testing.T) {
 	}
 	if err := guarded.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
 		t.Fatalf("CheckRedirect error = %v, want http.ErrUseLastResponse", err)
+	}
+}
+
+// The policy tests below call followRedirects with parsed requests; httptest.NewRequest
+// parses URLs without opening a socket.
+
+func redirectPolicyRequest(method, rawURL string, headers map[string]string) *http.Request {
+	req := httptest.NewRequest(method, rawURL, nil)
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	return req
+}
+
+func redirectPolicyVia(method, rawURL string) []*http.Request {
+	return []*http.Request{httptest.NewRequest(method, rawURL, nil)}
+}
+
+func requireRedirectPolicyStopped(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("followRedirects error = %v, want http.ErrUseLastResponse", err)
+	}
+}
+
+// Address fixtures are built from octets so the boundary tables stay concise.
+// The comments name the RFC that defines each range.
+func ipv4String(a, b, c, d byte) string {
+	return netip.AddrFrom4([4]byte{a, b, c, d}).String()
+}
+
+func ipv6String(octets [16]byte) string {
+	return netip.AddrFrom16(octets).String()
+}
+
+// mappedIPv4String renders an IPv4 address as an RFC 4291 IPv4-mapped IPv6 address.
+func mappedIPv4String(a, b, c, d byte) string {
+	var octets [16]byte
+	octets[10], octets[11] = 0xff, 0xff
+	octets[12], octets[13], octets[14], octets[15] = a, b, c, d
+	return netip.AddrFrom16(octets).String()
+}
+
+var (
+	ipv6Loopback    = [16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	ipv6ULAFC       = [16]byte{0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	ipv6ULAFD       = [16]byte{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	ipv6LinkLocal   = [16]byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	ipv6Multicast   = [16]byte{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	ipv6Unspecified = [16]byte{}
+)
+
+// TestIsBlockedRedirectHost covers the reserved local and non-public names and the
+// protocol ranges the redirect policy must not leave for a cross-host target.
+func TestIsBlockedRedirectHost(t *testing.T) {
+	cases := []struct {
+		host    string
+		blocked bool
+	}{
+		// Local hostnames and reserved name spaces (RFC 6761, RFC 8375).
+		{"localhost", true},
+		{"localhost.", true},
+		{"service.localhost", true},
+		{"sample.internal", true},
+		{"sample.local", true},
+		{"sample.home.arpa", true},
+		{"singlelabel", true},
+
+		// Loopback (RFC 5735 and RFC 4291).
+		{ipv4String(127, 0, 0, 1), true},
+		{ipv4String(127, 1, 2, 3), true},
+		{ipv6String(ipv6Loopback), true},
+
+		// Private IPv4 space (RFC 1918).
+		{ipv4String(10, 0, 0, 1), true},
+		{ipv4String(172, 16, 0, 1), true},
+		{ipv4String(172, 31, 255, 255), true},
+		{ipv4String(192, 168, 1, 1), true},
+
+		// Link-local (RFC 3927 and RFC 4291).
+		{ipv4String(169, 254, 169, 254), true},
+		{ipv6String(ipv6LinkLocal), true},
+
+		// Carrier-grade shared space (RFC 6598).
+		{ipv4String(100, 64, 0, 1), true},
+		{ipv4String(100, 127, 255, 255), true},
+
+		// Unique local IPv6 (RFC 4193).
+		{ipv6String(ipv6ULAFC), true},
+		{ipv6String(ipv6ULAFD), true},
+
+		// Unspecified and multicast addresses.
+		{ipv4String(0, 0, 0, 0), true},
+		{ipv6String(ipv6Unspecified), true},
+		{ipv4String(224, 0, 0, 1), true},
+		{ipv6String(ipv6Multicast), true},
+
+		// IPv4-mapped IPv6 addresses (RFC 4291).
+		{mappedIPv4String(127, 0, 0, 1), true},
+		{mappedIPv4String(10, 0, 0, 1), true},
+
+		// Ordinary public names and documentation ranges stay allowed.
+		{"example.com", false},
+		{"cdn.example.com", false},
+		{"files.example.net", false},
+		{"203.0.113.9", false},                 // RFC 5737 documentation range
+		{"2001:db8::1", false},                 // RFC 3849 documentation range
+		{ipv4String(172, 32, 0, 1), false},     // just outside the RFC 1918 range
+		{ipv4String(100, 63, 255, 255), false}, // just outside the RFC 6598 range
+	}
+	for _, tc := range cases {
+		if got := isBlockedRedirectHost(tc.host); got != tc.blocked {
+			t.Errorf("isBlockedRedirectHost(%q) = %v, want %v", tc.host, got, tc.blocked)
+		}
+	}
+}
+
+// TestFollowRedirectsBlocksUnsafeCrossHost checks a few representative targets end to
+// end; the full range matrix lives in TestIsBlockedRedirectHost.
+func TestFollowRedirectsBlocksUnsafeCrossHost(t *testing.T) {
+	first := redirectPolicyVia(http.MethodGet, "https://cdn.example.com/package.tgz")
+	targets := []string{
+		"http://" + ipv4String(10, 0, 0, 1) + "/package.tgz",
+		"http://" + ipv4String(127, 0, 0, 1) + "/package.tgz",
+		"http://" + ipv4String(169, 254, 169, 254) + "/package.tgz",
+		"http://sample.internal/package.tgz",
+	}
+	for _, raw := range targets {
+		t.Run(raw, func(t *testing.T) {
+			requireRedirectPolicyStopped(t, followRedirects(redirectPolicyRequest(http.MethodGet, raw, nil), first))
+		})
+	}
+}
+
+// TestFollowRedirectsSameHostLocalAllowed pins the loopback test-server shape: the host
+// matches the first hop even when the port changes, so a same-host redirect is followed.
+func TestFollowRedirectsSameHostLocalAllowed(t *testing.T) {
+	cases := []struct {
+		name   string
+		first  string
+		target string
+	}{
+		{
+			"ipv4 loopback port change",
+			"http://" + ipv4String(127, 0, 0, 1) + ":1111/package.tgz",
+			"http://" + ipv4String(127, 0, 0, 1) + ":2222/package.tgz",
+		},
+		{
+			"reserved name same host",
+			"http://sample.internal:8080/package.tgz",
+			"http://sample.internal:9090/package.tgz",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			via := redirectPolicyVia(http.MethodGet, tc.first)
+			next := redirectPolicyRequest(http.MethodGet, tc.target, map[string]string{
+				"Authorization":       "Bearer secret",
+				"Cookie":              "session=abc",
+				"Proxy-Authorization": "Basic cHJveHk6cHJveHk=",
+			})
+			if err := followRedirects(next, via); err != nil {
+				t.Fatalf("same-host redirect rejected: %v", err)
+			}
+			// The port changes, so the origin changes and credentials are dropped.
+			for _, name := range []string{"Authorization", "Cookie", "Proxy-Authorization"} {
+				if got := next.Header.Get(name); got != "" {
+					t.Fatalf("%s survived a different-port redirect: %q", name, got)
+				}
+			}
+		})
+	}
+}
+
+// TestFollowRedirectsAllowsPublicTargets keeps ordinary public and documentation hosts.
+func TestFollowRedirectsAllowsPublicTargets(t *testing.T) {
+	first := redirectPolicyVia(http.MethodGet, "https://cdn.example.com/package.tgz")
+	for _, raw := range []string{
+		"https://files.example.net/package.tgz",
+		"https://203.0.113.9/package.tgz",
+		"https://[2001:db8::1]/package.tgz",
+	} {
+		if err := followRedirects(redirectPolicyRequest(http.MethodGet, raw, nil), first); err != nil {
+			t.Errorf("public target %s rejected: %v", raw, err)
+		}
+	}
+}
+
+func TestFollowRedirectsStopsAfterTenHops(t *testing.T) {
+	target := "https://cdn.example.com/package.tgz"
+	next := redirectPolicyRequest(http.MethodGet, target, nil)
+
+	nine := make([]*http.Request, 9)
+	for i := range nine {
+		nine[i] = httptest.NewRequest(http.MethodGet, target, nil)
+	}
+	if err := followRedirects(next, nine); err != nil {
+		t.Fatalf("nine prior hops were rejected: %v", err)
+	}
+
+	ten := append(nine, httptest.NewRequest(http.MethodGet, target, nil))
+	err := followRedirects(next, ten)
+	if err == nil || !strings.Contains(err.Error(), "10 redirects") {
+		t.Fatalf("ten hops error = %v, want the redirect ceiling error", err)
+	}
+}
+
+func TestFollowRedirectsRejectsUnsupportedSchemeAndUserinfo(t *testing.T) {
+	first := redirectPolicyVia(http.MethodGet, "https://cdn.example.com/package.tgz")
+	for _, raw := range []string{
+		"ftp://cdn.example.com/package.tgz",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"gopher://cdn.example.com/_file",
+		"https://user:secret@cdn.example.com/package.tgz",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			requireRedirectPolicyStopped(t, followRedirects(redirectPolicyRequest(http.MethodGet, raw, nil), first))
+		})
+	}
+}
+
+func TestFollowRedirectsBlocksHTTPSDowngrade(t *testing.T) {
+	cases := []struct {
+		name   string
+		via    []*http.Request
+		target string
+		stop   bool
+	}{
+		{
+			name:   "https to http",
+			via:    redirectPolicyVia(http.MethodGet, "https://cdn.example.com/package.tgz"),
+			target: "http://cdn.example.com/package.tgz",
+			stop:   true,
+		},
+		{
+			name:   "uppercase https to http",
+			via:    redirectPolicyVia(http.MethodGet, "HTTPS://cdn.example.com/package.tgz"),
+			target: "http://cdn.example.com/package.tgz",
+			stop:   true,
+		},
+		{
+			name:   "http to https upgrade allowed",
+			via:    redirectPolicyVia(http.MethodGet, "http://cdn.example.com/package.tgz"),
+			target: "https://cdn.example.com/package.tgz",
+		},
+		{
+			name:   "https to https allowed",
+			via:    redirectPolicyVia(http.MethodGet, "https://cdn.example.com/package.tgz"),
+			target: "https://cdn.example.com/package.tgz",
+		},
+		{
+			name: "http to https to http blocked",
+			via: []*http.Request{
+				httptest.NewRequest(http.MethodGet, "http://cdn.example.com/package.tgz", nil),
+				httptest.NewRequest(http.MethodGet, "https://cdn.example.com/package.tgz", nil),
+			},
+			target: "http://cdn.example.com/package.tgz",
+			stop:   true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := followRedirects(redirectPolicyRequest(http.MethodGet, tc.target, nil), tc.via)
+			if tc.stop {
+				requireRedirectPolicyStopped(t, err)
+				return
+			}
+			if err != nil {
+				t.Fatalf("redirect rejected: %v", err)
+			}
+		})
+	}
+}
+
+func TestFollowRedirectsRejectsNonReadMethods(t *testing.T) {
+	target := "https://cdn.example.com/package.tgz"
+	for _, initial := range []string{
+		http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+	} {
+		for _, nextMethod := range []string{http.MethodGet, initial} {
+			name := initial + "-to-" + nextMethod
+			t.Run(name, func(t *testing.T) {
+				via := redirectPolicyVia(initial, target)
+				requireRedirectPolicyStopped(t,
+					followRedirects(redirectPolicyRequest(nextMethod, target, nil), via))
+			})
+		}
+	}
+
+	// A 307/308 preserves a write method even when the initial request was GET.
+	requireRedirectPolicyStopped(t,
+		followRedirects(
+			redirectPolicyRequest(http.MethodPost, target, nil),
+			redirectPolicyVia(http.MethodGet, target)))
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		t.Run(method, func(t *testing.T) {
+			via := redirectPolicyVia(method, target)
+			next := redirectPolicyRequest(method, "https://cdn.example.com/other.tgz", nil)
+			if err := followRedirects(next, via); err != nil {
+				t.Fatalf("%s redirect was rejected: %v", method, err)
+			}
+		})
+	}
+}
+
+func TestFollowRedirectsStripsSensitiveHeadersAcrossOrigin(t *testing.T) {
+	headers := map[string]string{
+		"Authorization":       "Bearer secret",
+		"Cookie":              "session=abc",
+		"Proxy-Authorization": "Basic cHJveHk6cHJveHk=",
+	}
+	cases := []struct {
+		name         string
+		first        string
+		target       string
+		wantStripped bool
+	}{
+		{"different host", "https://cdn.example.com/a.tgz", "https://files.example.net/a.tgz", true},
+		{"sibling subdomain", "https://example.com/a.tgz", "https://cdn.example.com/a.tgz", true},
+		{"different scheme", "http://cdn.example.com/a.tgz", "https://cdn.example.com/a.tgz", true},
+		{"different port", "https://cdn.example.com/a.tgz", "https://cdn.example.com:8443/a.tgz", true},
+		{"same origin path", "https://cdn.example.com/a.tgz", "https://cdn.example.com/b.tgz", false},
+		{"default https port", "https://cdn.example.com/a.tgz", "https://cdn.example.com:443/b.tgz", false},
+		{"default http port", "http://cdn.example.com/a.tgz", "http://cdn.example.com:80/b.tgz", false},
+		{"trailing dot host", "https://cdn.example.com/a.tgz", "https://cdn.example.com./b.tgz", false},
+		{"uppercase host", "https://cdn.example.com/a.tgz", "https://CDN.EXAMPLE.COM/b.tgz", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			via := redirectPolicyVia(http.MethodGet, tc.first)
+			next := redirectPolicyRequest(http.MethodGet, tc.target, headers)
+			if err := followRedirects(next, via); err != nil {
+				t.Fatalf("redirect rejected: %v", err)
+			}
+			for name, want := range headers {
+				got := next.Header.Get(name)
+				switch {
+				case tc.wantStripped && got != "":
+					t.Fatalf("%s survived cross-origin redirect: %q", name, got)
+				case !tc.wantStripped && got != want:
+					t.Fatalf("%s changed on same-origin redirect: got %q want %q", name, got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestFollowRedirectsStripsHeadersOnReturnToFirstOrigin covers A -> B -> A: the target
+// matches the first origin but differs from the immediately previous hop.
+func TestFollowRedirectsStripsHeadersOnReturnToFirstOrigin(t *testing.T) {
+	firstURL := "https://cdn.example.com/a.tgz"
+	otherURL := "https://files.example.net/b.tgz"
+	first := httptest.NewRequest(http.MethodGet, firstURL, nil)
+	other := httptest.NewRequest(http.MethodGet, otherURL, nil)
+
+	other.Header.Set("Authorization", "Bearer secret")
+	other.Header.Set("Cookie", "session=abc")
+	if err := followRedirects(other, []*http.Request{first}); err != nil {
+		t.Fatal(err)
+	}
+
+	back := redirectPolicyRequest(http.MethodGet, firstURL, map[string]string{
+		"Authorization":       "Bearer secret",
+		"Cookie":              "session=abc",
+		"Proxy-Authorization": "Basic cHJveHk6cHJveHk=",
+	})
+	if err := followRedirects(back, []*http.Request{first, other}); err != nil {
+		t.Fatalf("A -> B -> A redirect rejected: %v", err)
+	}
+	for _, name := range []string{"Authorization", "Cookie", "Proxy-Authorization"} {
+		if got := back.Header.Get(name); got != "" {
+			t.Fatalf("%s survived an A -> B -> A redirect: %q", name, got)
+		}
+	}
+}
+
+func TestCanonicalRedirectHost(t *testing.T) {
+	cases := map[string]string{
+		"cdn.example.com":                    "cdn.example.com",
+		"CDN.EXAMPLE.COM.":                   "cdn.example.com",
+		"  cdn.example.com..  ":              "cdn.example.com",
+		"[cdn.example.com]":                  "cdn.example.com",
+		ipv4String(127, 0, 0, 1):             ipv4String(127, 0, 0, 1),
+		"[" + ipv6String(ipv6Loopback) + "]": ipv6String(ipv6Loopback),
+		"localhost.":                         "localhost",
+	}
+	for input, want := range cases {
+		if got := canonicalRedirectHost(input); got != want {
+			t.Fatalf("canonicalRedirectHost(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestFollowRedirectsFailsClosedOnMalformedChain(t *testing.T) {
+	valid := httptest.NewRequest(http.MethodGet, "https://cdn.example.com/package.tgz", nil)
+	tests := []struct {
+		name string
+		req  *http.Request
+		via  []*http.Request
+	}{
+		{"empty via", valid, nil},
+		{"nil first request", valid, []*http.Request{nil}},
+		{"nil first url", valid, []*http.Request{{Method: http.MethodGet}}},
+		{"nil previous url", valid, []*http.Request{valid, {Method: http.MethodGet}}},
+		{"nil request url", &http.Request{Method: http.MethodGet}, []*http.Request{valid}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			requireRedirectPolicyStopped(t, followRedirects(tc.req, tc.via))
+		})
+	}
+}
+
+// TestAuthHTTPRefusesRedirectForRealRequest pins the credential client's no-redirect
+// policy for a non-nil request, complementing the shallow-copy and fallback tests.
+func TestAuthHTTPRefusesRedirectForRealRequest(t *testing.T) {
+	client := (&App{}).authHTTP()
+	req := httptest.NewRequest(http.MethodGet, "https://chatgpt.com/backend-api/me", nil)
+	if err := client.CheckRedirect(req, []*http.Request{req}); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("authHTTP CheckRedirect = %v, want http.ErrUseLastResponse", err)
 	}
 }

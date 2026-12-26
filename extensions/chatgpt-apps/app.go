@@ -7,7 +7,10 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -96,14 +99,157 @@ func newApp(ep endpoints) *App {
 	}
 }
 
-// followRedirects is the stdlib default redirect policy (at most ten hops) made explicit
-// for the unauthenticated CDN download client. net/http still strips sensitive headers on
-// cross-origin hops before invoking it.
-func followRedirects(_ *http.Request, via []*http.Request) error {
-	if len(via) >= 10 {
+// maxRedirectHops is the stdlib default ceiling for one plugin download chain.
+const maxRedirectHops = 10
+
+// sensitiveRedirectHeaders are credentials that must not reach another origin. net/http
+// still copies them to a sibling subdomain and can re-copy them on an A -> B -> A chain,
+// so the policy drops them explicitly on every cross-origin hop.
+var sensitiveRedirectHeaders = []string{
+	"Authorization",
+	"Cookie",
+	"Proxy-Authorization",
+}
+
+// followRedirects guards the unauthenticated CDN download client. It follows at most
+// ten GET/HEAD hops, never leaves http(s), never downgrades an HTTPS hop to plaintext,
+// and refuses URL userinfo. A redirect to another host that names loopback, private,
+// link-local, unspecified or CGNAT space, or a reserved local/intranet namespace, is
+// refused; the same host as the first hop stays allowed so a local loopback test server
+// can redirect between its own paths. When the target is cross-origin against the first
+// or previous hop, the credential headers are removed before the request is sent.
+func followRedirects(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirectHops {
 		return errors.New("stopped after 10 redirects")
 	}
+	// Direct unit calls pass nil; net/http always supplies the request.
+	if req == nil {
+		return nil
+	}
+	if len(via) == 0 || via[0] == nil || via[0].URL == nil || req.URL == nil {
+		return http.ErrUseLastResponse
+	}
+	first := via[0]
+	last := via[len(via)-1]
+	if last == nil || last.URL == nil {
+		return http.ErrUseLastResponse
+	}
+
+	if !isRedirectReadMethod(first.Method) || !isRedirectReadMethod(req.Method) {
+		return http.ErrUseLastResponse
+	}
+	targetScheme := canonicalRedirectScheme(req.URL.Scheme)
+	if targetScheme != "http" && targetScheme != "https" {
+		return http.ErrUseLastResponse
+	}
+	if req.URL.User != nil {
+		return http.ErrUseLastResponse
+	}
+	// Once any predecessor used HTTPS, a plaintext target would expose the download URL's
+	// token in the query string; checking every hop also rejects http -> https -> http.
+	for _, previous := range via {
+		if previous != nil && previous.URL != nil &&
+			canonicalRedirectScheme(previous.URL.Scheme) == "https" && targetScheme != "https" {
+			return http.ErrUseLastResponse
+		}
+	}
+
+	targetHost := canonicalRedirectHost(req.URL.Hostname())
+	if targetHost == "" {
+		return http.ErrUseLastResponse
+	}
+	firstHost := canonicalRedirectHost(first.URL.Hostname())
+	if targetHost != firstHost && isBlockedRedirectHost(targetHost) {
+		return http.ErrUseLastResponse
+	}
+
+	targetOrigin := redirectOrigin(req.URL)
+	if targetOrigin != redirectOrigin(first.URL) || targetOrigin != redirectOrigin(last.URL) {
+		for _, name := range sensitiveRedirectHeaders {
+			req.Header.Del(name)
+		}
+	}
 	return nil
+}
+
+func isRedirectReadMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead
+}
+
+func canonicalRedirectScheme(scheme string) string {
+	return strings.ToLower(strings.TrimSpace(scheme))
+}
+
+// canonicalRedirectHost lowercases a hostname and removes whitespace, IPv6 brackets
+// and the root-label trailing dot(s).
+func canonicalRedirectHost(host string) string {
+	host = strings.TrimSpace(host)
+	host = strings.TrimPrefix(host, "[")
+	host = strings.TrimSuffix(host, "]")
+	for strings.HasSuffix(host, ".") {
+		host = strings.TrimSuffix(host, ".")
+	}
+	return strings.ToLower(host)
+}
+
+// redirectOrigin identifies an origin by canonical scheme, host and effective port,
+// treating the default HTTP/HTTPS ports as omitted.
+func redirectOrigin(u *url.URL) string {
+	scheme := canonicalRedirectScheme(u.Scheme)
+	host := canonicalRedirectHost(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return scheme + "://" + host + ":" + port
+}
+
+// isBlockedRedirectHost reports whether a cross-host target names this machine or a
+// reserved local/intranet namespace. IP literals are classified first (including
+// IPv4-mapped IPv6 after Unmap); DNS names then match the local-name suffixes and
+// dotless single-label rule.
+func isBlockedRedirectHost(host string) bool {
+	host = canonicalRedirectHost(host)
+	if addr, err := netip.ParseAddr(strings.Split(host, "%")[0]); err == nil {
+		addr = addr.Unmap()
+		switch {
+		case addr.IsLoopback(),
+			addr.IsPrivate(),
+			addr.IsLinkLocalUnicast(),
+			addr.IsLinkLocalMulticast(),
+			addr.IsMulticast(),
+			addr.IsUnspecified(),
+			isCGNATAddr(addr):
+			return true
+		}
+		return false
+	}
+	switch {
+	case host == "localhost",
+		strings.HasSuffix(host, ".localhost"),
+		strings.HasSuffix(host, ".internal"),
+		strings.HasSuffix(host, ".local"),
+		host == "home.arpa",
+		strings.HasSuffix(host, ".home.arpa"),
+		!strings.Contains(host, "."):
+		return true
+	}
+	return false
+}
+
+// isCGNATAddr reports the RFC 6598 shared-address range, which the stdlib private
+// predicate does not cover: its first byte is 100 and the second byte is 64..127.
+func isCGNATAddr(addr netip.Addr) bool {
+	if !addr.Is4() {
+		return false
+	}
+	octets := addr.As4()
+	return octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127
 }
 
 // authHTTP is a shallow copy of the shared client for requests that carry the sign-in

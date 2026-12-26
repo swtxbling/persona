@@ -447,19 +447,315 @@ func f() {
 		defer u.Stop()
 	}
 }`},
-		{"reassignment followed by stop", `package p
-import "time"
-func f() {
-	t := time.NewTicker(time.Second)
-	t = time.NewTicker(time.Second)
-	defer t.Stop()
-}`},
 	}
 	for _, tc := range safeCases {
 		t.Run("safe/"+tc.name, func(t *testing.T) {
 			findings := timerGuardScan(t, tc.src)
 			if len(findings) != 0 {
 				t.Fatalf("expected no findings, got %v", findings)
+			}
+		})
+	}
+}
+
+// TestTimerGuardVarInitializerTraversal ensures var/const initializers are
+// walked at the current loop depth: time.After and time.Tick inside a loop are
+// detected even when bound to a local var, and constructors in nested calls are
+// observed too.
+func TestTimerGuardVarInitializerTraversal(t *testing.T) {
+	inLoop := `package p
+import "time"
+func f() {
+	for {
+		var ch = time.After(time.Second)
+		<-ch
+		var tk = time.Tick(time.Second)
+		_ = tk
+		var wrapped = wrap(time.After(time.Second))
+		_ = wrapped
+	}
+}
+func wrap(v <-chan time.Time) <-chan time.Time { return v }
+`
+	findings := timerGuardScan(t, inLoop)
+	if got := timerGuardCountKind(findings, TimerGuardKindTimerAfterInLoop); got != 2 {
+		t.Fatalf("wanted 2 loop After findings from var initializers, got %d: %v", got, findings)
+	}
+	if got := timerGuardCountKind(findings, TimerGuardKindTimerTick); got != 1 {
+		t.Fatalf("wanted 1 Tick finding from var initializer, got %d: %v", got, findings)
+	}
+
+	outsideLoop := `package p
+import "time"
+func f() {
+	var ch = time.After(time.Second)
+	<-ch
+}
+`
+	if findings := timerGuardScan(t, outsideLoop); timerGuardCountKind(findings, TimerGuardKindTimerAfterInLoop) != 0 {
+		t.Fatalf("time.After in a var initializer outside a loop must not be flagged: %v", findings)
+	}
+
+	// A timer constructor in a var initializer is still bound and tracked.
+	stopped := `package p
+import "time"
+func f() {
+	var t = time.NewTicker(time.Second)
+	t.Stop()
+}
+`
+	if findings := timerGuardScan(t, stopped); len(findings) != 0 {
+		t.Fatalf("var-bound ticker stopped explicitly must be clean: %v", findings)
+	}
+	leaked := `package p
+import "time"
+func f() {
+	var t = time.NewTimer(time.Second)
+	_ = t
+}
+`
+	if findings := timerGuardScan(t, leaked); timerGuardCountKind(findings, TimerGuardKindTimerUnstopped) != 1 {
+		t.Fatalf("wanted 1 unstopped var-bound timer, got %v", findings)
+	}
+}
+
+// TestTimerGuardCompositeLiteralOwnership verifies timers nested in struct,
+// slice and map composite literals are associated with the host variable so
+// returning the host transfers ownership, while a local host that never leaves
+// the function and is never stopped still leaks.
+func TestTimerGuardCompositeLiteralOwnership(t *testing.T) {
+	returnStruct := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	h := &H{timer: time.NewTimer(time.Second)}
+	return h
+}
+`
+	if findings := timerGuardScan(t, returnStruct); len(findings) != 0 {
+		t.Fatalf("returning the struct host must transfer the embedded timer: %v", findings)
+	}
+
+	returnSlice := `package p
+import "time"
+func f() []*time.Ticker {
+	t := time.NewTicker(time.Second)
+	host := []*time.Ticker{t}
+	return host
+}
+`
+	if findings := timerGuardScan(t, returnSlice); len(findings) != 0 {
+		t.Fatalf("returning the slice host must transfer the embedded ticker: %v", findings)
+	}
+
+	returnMap := `package p
+import "time"
+func f() map[string]*time.Timer {
+	host := map[string]*time.Timer{"k": time.NewTimer(time.Second)}
+	return host
+}
+`
+	if findings := timerGuardScan(t, returnMap); len(findings) != 0 {
+		t.Fatalf("returning the map host must transfer the embedded timer: %v", findings)
+	}
+
+	localLeak := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() {
+	h := &H{timer: time.NewTimer(time.Second)}
+	_ = h
+}
+`
+	findings := timerGuardScan(t, localLeak)
+	if got := timerGuardCountKind(findings, TimerGuardKindTimerUnstopped); got != 1 {
+		t.Fatalf("wanted 1 unstopped embedded timer in a local host, got %d: %v", got, findings)
+	}
+}
+
+// TestTimerGuardReassignmentReplacesBinding ensures a sequential reassignment
+// detaches the overwritten allocation: stopping the current value must not
+// whitewash the earlier timer, which leaks.
+func TestTimerGuardReassignmentReplacesBinding(t *testing.T) {
+	src := `package p
+import "time"
+func f() {
+	t := time.NewTimer(time.Second)
+	t = time.NewTimer(time.Second)
+	t.Stop()
+}
+`
+	findings := timerGuardScan(t, src)
+	if len(findings) != 1 {
+		t.Fatalf("wanted exactly 1 finding for the overwritten timer, got %v", findings)
+	}
+	if findings[0].Line != 4 {
+		t.Fatalf("the overwritten first timer at line 4 must be reported, got line %d", findings[0].Line)
+	}
+
+	// The deferred-stop form behaves the same.
+	deferred := `package p
+import "time"
+func f() {
+	t := time.NewTicker(time.Second)
+	t = time.NewTicker(time.Second)
+	defer t.Stop()
+}
+`
+	findings = timerGuardScan(t, deferred)
+	if len(findings) != 1 || findings[0].Line != 4 {
+		t.Fatalf("wanted the first ticker at line 4 reported, got %v", findings)
+	}
+
+	// An alias keeps the old allocation reachable and stoppable independently.
+	alias := `package p
+import "time"
+func f() {
+	t := time.NewTimer(time.Second)
+	u := t
+	t = time.NewTimer(time.Second)
+	u.Stop()
+}
+`
+	findings = timerGuardScan(t, alias)
+	if len(findings) != 1 {
+		t.Fatalf("only the orphaned second timer should be reported, got %v", findings)
+	}
+}
+
+// TestTimerGuardReassignmentClearsDirectStop ensures a direct Stop (plain or
+// deferred method call) applies only to the value present at that moment and
+// must not whitewash a timer assigned afterwards. A closure-captured Stop
+// (defer func(){ t.Stop() }()) still applies to the final value.
+func TestTimerGuardReassignmentClearsDirectStop(t *testing.T) {
+	direct := `package p
+import "time"
+func f() {
+	t := time.NewTimer(time.Second)
+	t.Stop()
+	t = time.NewTimer(time.Second)
+}
+`
+	findings := timerGuardScan(t, direct)
+	if len(findings) != 1 || findings[0].Line != 6 {
+		t.Fatalf("the timer assigned after direct Stop must be reported, got %v", findings)
+	}
+
+	deferredMethod := `package p
+import "time"
+func f() {
+	t := time.NewTimer(time.Second)
+	defer t.Stop()
+	t = time.NewTimer(time.Second)
+}
+`
+	findings = timerGuardScan(t, deferredMethod)
+	if len(findings) != 1 || findings[0].Line != 6 {
+		t.Fatalf("the timer assigned after deferred method Stop must be reported, got %v", findings)
+	}
+
+	// Closure-captured deferred Stop reads the variable at return time and
+	// therefore covers the reassigned value.
+	closure := `package p
+import "time"
+func f() {
+	t := time.NewTimer(time.Second)
+	defer func() { t.Stop() }()
+	t = time.NewTimer(time.Second)
+}
+`
+	if findings := timerGuardScan(t, closure); len(findings) != 0 {
+		t.Fatalf("closure-captured deferred Stop must cover the reassigned timer: %v", findings)
+	}
+}
+
+// TestTimerGuardBranchUnion keeps timers created in mutually exclusive
+// branches reachable through the shared variable. A Stop after the branch
+// stops the union; without one every branch timer leaks.
+func TestTimerGuardBranchUnion(t *testing.T) {
+	stopCases := map[string]string{
+		"if/else": `package p
+import "time"
+func f(cond bool) {
+	var t *time.Timer
+	if cond {
+		t = time.NewTimer(time.Second)
+	} else {
+		t = time.NewTimer(time.Second)
+	}
+	t.Stop()
+}
+`,
+		"switch": `package p
+import "time"
+func f(n int) {
+	var t *time.Timer
+	switch n {
+	case 1:
+		t = time.NewTimer(time.Second)
+	case 2:
+		t = time.NewTimer(time.Second)
+	}
+	t.Stop()
+}
+`,
+		"select": `package p
+import (
+	"context"
+	"time"
+)
+func f(ctx context.Context, ch chan struct{}) {
+	var t *time.Timer
+	select {
+	case <-ch:
+		t = time.NewTimer(time.Second)
+	default:
+		t = time.NewTimer(time.Second)
+	}
+	t.Stop()
+}
+`,
+	}
+	for name, src := range stopCases {
+		t.Run(name+" stopped after branches", func(t *testing.T) {
+			if findings := timerGuardScan(t, src); len(findings) != 0 {
+				t.Fatalf("post-branch Stop must cover both branch timers: %v", findings)
+			}
+		})
+	}
+
+	leakCases := map[string]string{
+		"if/else": `package p
+import "time"
+func f(cond bool) {
+	var t *time.Timer
+	if cond {
+		t = time.NewTimer(time.Second)
+	} else {
+		t = time.NewTimer(time.Second)
+	}
+	_ = t
+}
+`,
+		"switch": `package p
+import "time"
+func f(n int) {
+	var t *time.Timer
+	switch n {
+	case 1:
+		t = time.NewTimer(time.Second)
+	case 2:
+		t = time.NewTimer(time.Second)
+	}
+	_ = t
+}
+`,
+	}
+	for name, src := range leakCases {
+		t.Run(name+" no stop leaks both", func(t *testing.T) {
+			findings := timerGuardScan(t, src)
+			if got := timerGuardCountKind(findings, TimerGuardKindTimerUnstopped); got != 2 {
+				t.Fatalf("wanted both mutually-exclusive branch timers reported, got %d: %v", got, findings)
 			}
 		})
 	}

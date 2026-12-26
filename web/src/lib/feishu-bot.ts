@@ -7,6 +7,8 @@ import type { ScopedAssistantClient } from "./scoped-assistant-api";
 export interface BotFeatures {
   main: boolean;
   cards: boolean;
+  /** Opt-in: questions and approvals from agents and tasks started by Persona go to Lark, leaving manually opened desktop sessions off Lark; off by default, and a hub from before leaves it out. */
+  persona_cards?: boolean;
   all_cards: boolean;
   pushes: boolean;
   /** Routine normal background-agent completions also post a digest card to the Lark DM; off by default so only failed, blocked, or needs-reply turns interrupt. A hub from before leaves it out. */
@@ -203,7 +205,7 @@ export interface FeishuBotUpdate {
   larkcli_profile?: string;
 }
 
-export const DEFAULT_FEATURES: BotFeatures = { main: true, cards: true, all_cards: false, pushes: false, agent_done: false, sync: false, agents: false, reports: true, board: false, only_conclusions: false, workbench: false, report_steps: false, answer_new_card: false, topic_cot: true, dm_cot: false, cot_answer: false, read_group: false, read_group_direct: false, meetings: false };
+export const DEFAULT_FEATURES: BotFeatures = { main: true, cards: true, persona_cards: false, all_cards: false, pushes: false, agent_done: false, sync: false, agents: false, reports: true, board: false, only_conclusions: false, workbench: false, report_steps: false, answer_new_card: false, topic_cot: true, dm_cot: false, cot_answer: false, read_group: false, read_group_direct: false, meetings: false };
 
 /** What a hub from before the setting does: nudge after an hour. */
 export const DEFAULT_NUDGE_AFTER = 60;
@@ -299,25 +301,32 @@ export function credentialsUpdate(c: BotCredentials): FeishuBotUpdate {
   return { app_id: c.appID.trim(), domain: c.domain, ...(secret ? { app_secret: secret } : {}) };
 }
 
-/** The switches after turning one: "Questions from all agents" needs "Questions and approvals". */
+/** The switches after turning one: card scopes ("Questions from Persona-started agents" and "Questions from all agents") need "Questions and approvals". */
 export function withFeature(f: BotFeatures, key: keyof BotFeatures, on: boolean): BotFeatures {
   const next = { ...f, [key]: on };
-  if (key === "cards" && !on) next.all_cards = false;
-  if (key === "all_cards" && on) next.cards = true;
+  if (key === "cards" && !on) {
+    next.all_cards = false;
+    if (f.persona_cards !== undefined) next.persona_cards = false;
+  }
+  if ((key === "all_cards" || key === "persona_cards") && on) next.cards = true;
   return next;
 }
 
 /**
  * What turning one switch sends: that switch alone, so one changed elsewhere since this page loaded keeps its value (the
- * hub merges the switches it is sent over its own). The pair that goes together names both ("all cards" brings "cards"
- * along, "cards" off takes "all cards" with it): the hub does not tie them. A hub from before 0.1.12 replaces the whole
- * object it is sent, and says so by leaving `reports` out of its status: it gets every switch, as it always did.
+ * hub merges the switches it is sent over its own). The card-scope switches that go with "cards" name both ("all_cards" or
+ * "persona_cards" on brings "cards" along; "cards" off clears "all_cards" and, when the hub supports it, "persona_cards"):
+ * PUT /bots/feishu does not tie them. A hub from before 0.1.12 replaces the whole object it is sent, and says so by
+ * leaving `reports` out of its status: it gets every switch, as it always did.
  */
 export function featureEdit(f: BotFeatures, key: keyof BotFeatures, on: boolean): Partial<BotFeatures> {
   if (f.reports === undefined) return withFeature(f, key, on);
   const edit: Partial<BotFeatures> = { [key]: on };
-  if (key === "cards" && !on) edit.all_cards = false;
-  if (key === "all_cards" && on) edit.cards = true;
+  if (key === "cards" && !on) {
+    edit.all_cards = false;
+    if (f.persona_cards !== undefined) edit.persona_cards = false;
+  }
+  if ((key === "all_cards" || key === "persona_cards") && on) edit.cards = true;
   return edit;
 }
 

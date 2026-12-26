@@ -3,6 +3,8 @@
   "feature_main_detail": "メッセージはメインチャットに届き（/new、/list で切り替え）、返信は Lark に返します",
   "feature_cards_title": "質問と承認",
   "feature_cards_detail": "Persona や Lark から操作するエージェントが回答や承認を求めると、Lark にカードが届きます。タップするだけで完了します",
+  "feature_persona_cards_title": "Persona が起動したエージェントの質問",
+  "feature_persona_cards_detail": "Persona が起動したエージェントやタスクの質問と承認だけを Lark に送り、自分で開いたセッションは Lark に送りません",
   "feature_all_cards_title": "すべてのエージェントの質問",
   "feature_all_cards_detail": "お使いのコンピューター上のすべてのエージェントの質問と承認を Lark に送ります",
   "feature_pushes_title": "通知も Lark に送信",

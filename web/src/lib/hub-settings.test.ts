@@ -33,10 +33,20 @@ describe("feishu bot", () => {
     expect(credentialsUpdate({ appID: "a", appSecret: " s ", domain: "feishu" })).toEqual({ app_id: "a", domain: "feishu", app_secret: "s" });
   });
 
-  it("couples 所有 Agent 的提问 with 提问和批准", () => {
-    expect(withFeature({ ...DEFAULT_FEATURES, all_cards: true }, "cards", false)).toMatchObject({ cards: false, all_cards: false });
+  it("couples card scopes (persona_cards and all_cards) with 提问和批准", () => {
+    expect(withFeature({ ...DEFAULT_FEATURES, all_cards: true, persona_cards: true }, "cards", false)).toMatchObject({
+      cards: false,
+      all_cards: false,
+      persona_cards: false,
+    });
     expect(withFeature({ ...DEFAULT_FEATURES, cards: false }, "all_cards", true)).toMatchObject({ cards: true, all_cards: true });
+    expect(withFeature({ ...DEFAULT_FEATURES, cards: false }, "persona_cards", true)).toMatchObject({ cards: true, persona_cards: true });
+    expect(withFeature({ ...DEFAULT_FEATURES, persona_cards: true }, "persona_cards", false)).toMatchObject({ cards: true, persona_cards: false });
     expect(withFeature(DEFAULT_FEATURES, "sync", true)).toEqual({ ...DEFAULT_FEATURES, sync: true });
+    const { persona_cards: _personaCards, ...withoutPersonaCards } = DEFAULT_FEATURES;
+    const oldOff = withFeature({ ...withoutPersonaCards, all_cards: true }, "cards", false);
+    expect(oldOff).toMatchObject({ cards: false, all_cards: false });
+    expect("persona_cards" in oldOff).toBe(false);
   });
 
   it("sends only the switch that changed, so one changed elsewhere is not put back (#74)", () => {
@@ -45,15 +55,21 @@ describe("feishu bot", () => {
     expect(featureEdit(DEFAULT_FEATURES, "pushes", true)).toEqual({ pushes: true });
     expect(featureEdit({ ...DEFAULT_FEATURES, board: true }, "sync", true)).toEqual({ sync: true });
     expect(featureEdit(DEFAULT_FEATURES, "reports", false)).toEqual({ reports: false });
-    // The pair that goes together names both, since the hub does not tie them.
-    expect(featureEdit(DEFAULT_FEATURES, "cards", false)).toEqual({ cards: false, all_cards: false });
+    // Card scopes couple with cards on a hub that knows persona_cards; turning off either scope keeps cards on.
+    expect(featureEdit(DEFAULT_FEATURES, "cards", false)).toEqual({ cards: false, all_cards: false, persona_cards: false });
     expect(featureEdit(DEFAULT_FEATURES, "all_cards", true)).toEqual({ all_cards: true, cards: true });
     expect(featureEdit(DEFAULT_FEATURES, "all_cards", false)).toEqual({ all_cards: false });
+    expect(featureEdit(DEFAULT_FEATURES, "persona_cards", true)).toEqual({ persona_cards: true, cards: true });
+    expect(featureEdit({ ...DEFAULT_FEATURES, cards: false }, "persona_cards", true)).toEqual({ persona_cards: true, cards: true });
+    expect(featureEdit({ ...DEFAULT_FEATURES, persona_cards: true }, "persona_cards", false)).toEqual({ persona_cards: false });
     expect(featureEdit(DEFAULT_FEATURES, "cards", true)).toEqual({ cards: true });
+    // Older hub without persona_cards: turning off cards must not send an unknown persona_cards field.
+    const { persona_cards: _personaCards, ...olderHub } = DEFAULT_FEATURES;
+    expect(featureEdit(olderHub, "cards", false)).toEqual({ cards: false, all_cards: false });
   });
 
   it("sends every switch to a hub from before 0.1.12, which replaces the whole object (no `reports` in its status)", () => {
-    const { reports: _reports, board: _board, ...old } = DEFAULT_FEATURES;
+    const { reports: _reports, board: _board, persona_cards: _personaCards, ...old } = DEFAULT_FEATURES;
     expect(featureEdit(old, "pushes", true)).toEqual({ ...old, pushes: true });
     expect(featureEdit({ ...old, all_cards: true }, "cards", false)).toEqual({ ...old, cards: false, all_cards: false });
   });

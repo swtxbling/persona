@@ -3,6 +3,8 @@
   "feature_main_detail": "Messages go to the main chat (/new, /list to switch), and replies come back to Lark",
   "feature_cards_title": "Questions and approvals",
   "feature_cards_detail": "When Persona or an agent you drive from Lark needs an answer or approval, it sends a card in Lark. One tap does it.",
+  "feature_persona_cards_title": "Questions from Persona-started agents",
+  "feature_persona_cards_detail": "Questions and approvals from agents and tasks started by Persona go to Lark, while sessions you opened on your own stay off Lark",
   "feature_all_cards_title": "Questions from all agents",
   "feature_all_cards_detail": "Questions and approvals from every agent on all your computers go to Lark",
   "feature_pushes_title": "Send notifications to Lark",

@@ -8,6 +8,7 @@ import { Group, Row, settingsInputClass, Switch } from "../SettingsParts";
 export const FEATURES: { key: keyof BotFeatures; icon: IconName; title: string; detail: string }[] = [
   { key: "main", icon: "spark", title: t("settings-feishubot.feature_main_title"), detail: t("settings-feishubot.feature_main_detail") },
   { key: "cards", icon: "hand", title: t("settings-feishubot.feature_cards_title"), detail: t("settings-feishubot.feature_cards_detail") },
+  { key: "persona_cards", icon: "bell", title: t("settings-feishubot.feature_persona_cards_title"), detail: t("settings-feishubot.feature_persona_cards_detail") },
   { key: "all_cards", icon: "bell", title: t("settings-feishubot.feature_all_cards_title"), detail: t("settings-feishubot.feature_all_cards_detail") },
   { key: "pushes", icon: "send", title: t("settings-feishubot.feature_pushes_title"), detail: t("settings-feishubot.feature_pushes_detail") },
   { key: "agent_done", icon: "check", title: t("settings-feishubot.feature_agent_done_title"), detail: t("settings-feishubot.feature_agent_done_detail") },

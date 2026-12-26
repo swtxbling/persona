@@ -3,6 +3,8 @@
   "feature_main_detail": "消息会进入主对话（支持使用 /new、/list 切换对话），回复将直接发回飞书",
   "feature_cards_title": "提问与批准",
   "feature_cards_detail": "当 Persona 或在飞书中驱动的 Agent 需要你回答或批准时，会向飞书发送交互卡片，点击即可完成处理",
+  "feature_persona_cards_title": "Persona 启动的 Agent 提问",
+  "feature_persona_cards_detail": "仅将由 Persona 启动的 Agent 与任务的提问和批准请求发送至飞书，电脑上自己单独打开的会话不发到飞书",
   "feature_all_cards_title": "所有 Agent 的提问",
   "feature_all_cards_detail": "将各台电脑上所有 Agent 的提问与批准请求统一发送至飞书",
   "feature_pushes_title": "将通知同步至飞书",

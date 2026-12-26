@@ -164,7 +164,7 @@ const FEISHU_BOT_STATUS: FeishuBotStatus = {
   domain: "feishu",
   bot_name: "Persona Feishu",
   owner: { name: "Alice", paired_at: 1700000000 },
-  features: { main: true, cards: false, agent_done: false, report_steps: true, answer_new_card: true, topic_cot: false, dm_cot: false, cot_answer: false, read_group: false, read_group_direct: false, all_cards: false, pushes: true, sync: true, reports: true, board: false, workbench: false, only_conclusions: false, meetings: false, agents: true },
+  features: { main: true, cards: false, persona_cards: false, agent_done: false, report_steps: true, answer_new_card: true, topic_cot: false, dm_cot: false, cot_answer: false, read_group: false, read_group_direct: false, all_cards: false, pushes: true, sync: true, reports: true, board: false, workbench: false, only_conclusions: false, meetings: false, agents: true },
   nudge_after: 15,
 };
 
@@ -933,7 +933,7 @@ describe("Built-in services", () => {
     for (const { key, title } of FEATURES) {
       const switches = delivery.querySelectorAll<HTMLButtonElement>(`[role="switch"][aria-label="${title}"]`);
       expect(switches, key).toHaveLength(1);
-      if (key === "all_cards") expect(switches[0].disabled).toBe(true);
+      if (key === "all_cards" || key === "persona_cards") expect(switches[0].disabled).toBe(true);
     }
     // Agents driven in Feishu are folded in L3 with resolved machine name.
     const agentsToggle = host.querySelector<HTMLButtonElement>('[data-disclosure-row="feishu-agents"] > button')!;

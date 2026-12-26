@@ -92,6 +92,7 @@ export const FEISHU_CORE_FEATURE_KEYS: readonly (keyof BotFeatures)[] = [
 const CORE_FEATURE_SET = new Set<keyof BotFeatures>(FEISHU_CORE_FEATURE_KEYS);
 
 const HUB_GATED_FEATURE_KEYS = new Set<keyof BotFeatures>([
+  "persona_cards",
   "agent_done",
   "report_steps",
   "answer_new_card",
@@ -122,6 +123,7 @@ function isFeatureVisible(key: keyof BotFeatures, features: BotFeatures): boolea
 
 function isFeatureDisabled(key: keyof BotFeatures, features: BotFeatures): boolean {
   return (
+    (key === "persona_cards" && !features.cards) ||
     (key === "all_cards" && !features.cards) ||
     (key === "agent_done" && !features.pushes) ||
     (key === "only_conclusions" && features.reports === false) ||

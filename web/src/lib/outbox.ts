@@ -18,7 +18,7 @@ import { chosenManager, noteConversation, otherManager } from "./manager-choice"
 import { apiOp, isTransient, OP_OFFLINE_MS, OP_RETRY_MS } from "./ops";
 import { echoed, isEcho, type Seen, type Sent } from "./echo";
 import { parseUserText, type ChatLine, type UserMessage } from "./turns";
-import type { Item, Session } from "./types";
+import type { Item, Session, UndeliveredMessage } from "./types";
 import { beginMessageSend, messageDelivered, messageDeliveredWhileWorking, settleMessageEcho } from "./message-send";
 import { assertDelivered, isKept, showKept, type KeptReply } from "./undelivered";
 import { clearPayloadImages, deletePayloadImages, flushPayloadImages, readPayloadImages, savePayloadImages } from "./payload-images";
@@ -207,20 +207,29 @@ export const CLOCK_SLACK_MS = 120_000;
 /** When this tab sent a message, by its client_msg_id, still known after a reload (lib/own-sends.ts). */
 type SentAt = (id: string) => number | undefined;
 
-/** When a line was written, for placeFailed: an exchange's message (this page's time for one sent from here; else the
- *  computer's, two minutes' slack for its clock, so a near tie leaves the failed message below); none for other lines. */
-function lineWritten(line: ChatLine, sentAt?: SentAt): number | undefined {
-  if (line.kind === "supervision") return line.lines.map((l) => lineWritten(l, sentAt)).find((at) => at !== undefined);
+/** Server/computer timestamp of a line with two minutes' clock slack subtracted, matching the cross-device fallback of
+ *  `placeFailed` and Android's `undeliveredLineTimeMillis` (#38509). */
+function lineServerTime(line: ChatLine): number | undefined {
+  if (line.kind === "supervision") return line.lines.map(lineServerTime).find((at) => at !== undefined);
   if (line.kind === "background_fold") {
     const ts = Date.parse(line.item.ts ?? "");
     return Number.isNaN(ts) ? undefined : ts - CLOCK_SLACK_MS;
   }
   if (line.kind !== "segment" || !line.seg.user) return undefined;
+  const ts = Date.parse(line.seg.user.ts ?? "");
+  return Number.isNaN(ts) ? undefined : ts - CLOCK_SLACK_MS;
+}
+
+/** When a line was written, for placeFailed: an exchange's message (this page's time for one sent from here; else the
+ *  computer's, two minutes' slack for its clock, so a near tie leaves the failed message below); none for other lines. */
+function lineWritten(line: ChatLine, sentAt?: SentAt): number | undefined {
+  if (line.kind === "supervision") return line.lines.map((l) => lineWritten(l, sentAt)).find((at) => at !== undefined);
+  if (line.kind === "background_fold") return lineServerTime(line);
+  if (line.kind !== "segment" || !line.seg.user) return undefined;
   const id = line.seg.user.client_msg_id;
   const mine = id ? written.get(id) ?? sentAt?.(id) : undefined;
   if (mine !== undefined) return mine;
-  const ts = Date.parse(line.seg.user.ts ?? "");
-  return Number.isNaN(ts) ? undefined : ts - CLOCK_SLACK_MS;
+  return lineServerTime(line);
 }
 
 /** Where failed messages go (#1122, ChatLines.placeFailed in the apps): one written before a message sent after it goes
@@ -250,6 +259,93 @@ export function placeFailed(lines: ChatLine[], list: OutboxEntry[], historyFrom?
     else rest.push(e);
   }
   return { before, rest };
+}
+
+export interface UndeliveredPlacement {
+  before: Map<string, UndeliveredMessage[]>;
+  rest: UndeliveredMessage[];
+}
+
+const EMPTY_UNDELIVERED_PLACEMENT: UndeliveredPlacement = { before: new Map(), rest: [] };
+
+/**
+ * Where `Session.undelivered` rows belong in the chat timeline (#38509 Web Phase 1, aligned with Android #40416).
+ *
+ * Only terminal failures (`state === "failed"`, including `reason === "receipt_expired"`) participate in timestamp
+ * timeline placement. Active `state === "waiting"` entries always stay anchored in `rest` at the bottom.
+ *
+ * Each terminal failure with a parseable `at` timestamp is placed immediately before the first chronologically later
+ * line (using the same two-minute `CLOCK_SLACK_MS` fallback as `placeFailed` and Android `placeUndelivered`).
+ * Terminal failures older than `historyFrom - CLOCK_SLACK_MS` while older history remains unloaded are omitted (same
+ * window rule as `placeFailed`) and return in chronological position once older pages load. Terminal failures with no
+ * newer line or without a parseable timestamp stay safely in `rest`.
+ */
+export function placeUndelivered(
+  lines: readonly ChatLine[],
+  list: readonly UndeliveredMessage[],
+  historyFrom?: number,
+): UndeliveredPlacement {
+  if (!list.length) return EMPTY_UNDELIVERED_PLACEMENT;
+  const cutoff = historyFrom !== undefined && Number.isFinite(historyFrom) ? historyFrom - CLOCK_SLACK_MS : undefined;
+  const terminal: { index: number; at: number; message: UndeliveredMessage }[] = [];
+  const omittedIndexes = new Set<number>();
+  for (let index = 0; index < list.length; index++) {
+    const message = list[index]!;
+    if (message.state !== "failed") continue;
+    const at = message.at ? Date.parse(message.at) : NaN;
+    if (!Number.isFinite(at)) continue;
+    if (cutoff !== undefined && at < cutoff) {
+      omittedIndexes.add(index);
+      continue;
+    }
+    terminal.push({ index, at, message });
+  }
+  const before = new Map<string, UndeliveredMessage[]>();
+  const placedIndexes = new Set<number>();
+  if (terminal.length) {
+    terminal.sort((a, b) => a.at - b.at || a.index - b.index);
+    const after = lines.flatMap((line) => {
+      const at = lineServerTime(line);
+      return at === undefined ? [] : [{ id: line.id, at }];
+    });
+    for (const row of terminal) {
+      const anchor = after.find((l) => l.at > row.at);
+      if (!anchor) continue;
+      const bucket = before.get(anchor.id);
+      if (bucket) bucket.push(row.message);
+      else before.set(anchor.id, [row.message]);
+      placedIndexes.add(row.index);
+    }
+  }
+  const rest = list.filter((_, index) => !placedIndexes.has(index) && !omittedIndexes.has(index));
+  return { before, rest };
+}
+
+export type PlacedFailureItem =
+  | { kind: "outbox"; at: number; entry: OutboxEntry }
+  | { kind: "undelivered"; at: number; message: UndeliveredMessage };
+
+/** Interleaves local failed outbox entries and server failed `Session.undelivered` entries sharing one anchor line
+ *  in ascending timestamp order, with deterministic tie-breaking (outbox before undelivered, preserving input order). */
+export function mergePlacedFailures(
+  outboxEntries?: readonly OutboxEntry[],
+  undeliveredEntries?: readonly UndeliveredMessage[],
+): PlacedFailureItem[] {
+  const combined: { item: PlacedFailureItem; sourceRank: number; index: number }[] = [];
+  if (outboxEntries) {
+    for (let index = 0; index < outboxEntries.length; index++) {
+      const entry = outboxEntries[index]!;
+      combined.push({ item: { kind: "outbox", at: entry.at, entry }, sourceRank: 0, index });
+    }
+  }
+  if (undeliveredEntries) {
+    for (let index = 0; index < undeliveredEntries.length; index++) {
+      const message = undeliveredEntries[index]!;
+      combined.push({ item: { kind: "undelivered", at: Date.parse(message.at) || 0, message }, sourceRank: 1, index });
+    }
+  }
+  combined.sort((a, b) => a.item.at - b.item.at || a.sourceRank - b.sourceRank || a.index - b.index);
+  return combined.map((x) => x.item);
 }
 
 /** While the transcript has not anchored its first page (in either chat mode, even when a live send hides the loading

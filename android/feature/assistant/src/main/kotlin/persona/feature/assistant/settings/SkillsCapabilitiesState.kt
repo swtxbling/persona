@@ -293,7 +293,7 @@ internal class SkillsCapabilitiesController(
             set {
                 copy(
                     usageLoading = false,
-                    usageError = error.message?.trim()?.ifEmpty { null } ?: "",
+                    usageError = failureDetailReason(error).orEmpty(),
                 )
             }
         }
@@ -344,7 +344,7 @@ internal class SkillsCapabilitiesController(
             set {
                 copy(
                     surfaceLoading = false,
-                    surfaceError = error.message?.trim()?.ifEmpty { null } ?: "",
+                    surfaceError = failureDetailReason(error).orEmpty(),
                 )
             }
         }
@@ -395,7 +395,7 @@ internal class SkillsCapabilitiesController(
             set {
                 copy(
                     mcpLoading = false,
-                    mcpError = error.message?.trim()?.ifEmpty { null } ?: "",
+                    mcpError = failureDetailReason(error).orEmpty(),
                 )
             }
         }
@@ -405,7 +405,9 @@ internal class SkillsCapabilitiesController(
         val current = state.value.toolSurface ?: return
         if (state.value.surfaceSaving || current.isLockedByFile || targetMode == ToolSurfaceMode.UNKNOWN) return
         if (current.configuredMode == ToolSurfaceMode.UNKNOWN) return
-        set { copy(surfaceSaving = true, surfaceError = null, notice = null) }
+        // Fence any surface read still in flight so its stale status cannot overwrite the save.
+        surfaceGeneration++
+        set { copy(surfaceSaving = true, surfaceLoading = false, surfaceError = null, notice = null) }
         try {
             val updated = api.updateToolSurface(mode = targetMode, expectedMode = current.configuredMode)
             currentCoroutineContext().ensureActive()
@@ -424,12 +426,11 @@ internal class SkillsCapabilitiesController(
             loadToolSurface()
             loadUsage()
         } catch (error: Exception) {
-            val msg = error.message?.trim()?.ifEmpty { null }
             set {
                 copy(
                     surfaceSaving = false,
                     notice = SettingsNotice(
-                        msg?.let(SettingsText::plain) ?: SettingsText(R.string.assistant_cap_surface_save_failed),
+                        failureSettingsText(error, SettingsText(R.string.assistant_cap_surface_save_failed)),
                         error = true,
                     ),
                 )
@@ -446,9 +447,12 @@ internal class SkillsCapabilitiesController(
             }
             return
         }
+        // Fence a usage read still in flight so it cannot clobber the saved pin.
+        usageGeneration++
         val key = "pin:tool:${entry.name}"
         val sceneAtStart = current.scene
-        set { copy(busyKey = key, notice = null) }
+        // The fenced load will not clear usageLoading, so reset it here; a successful write reloads.
+        set { copy(busyKey = key, usageLoading = false, notice = null) }
         try {
             val payload = buildPinUpdatePayload(
                 kind = CapabilityUsageKind.TOOL,
@@ -472,12 +476,11 @@ internal class SkillsCapabilitiesController(
                 )
             }
         } catch (error: Exception) {
-            val msg = error.message?.trim()?.ifEmpty { null }
             set {
                 copy(
                     busyKey = null,
                     notice = SettingsNotice(
-                        msg?.let(SettingsText::plain) ?: SettingsText(R.string.assistant_settings_save_failed),
+                        failureSettingsText(error, SettingsText(R.string.assistant_settings_save_failed)),
                         error = true,
                     ),
                 )
@@ -489,8 +492,11 @@ internal class SkillsCapabilitiesController(
         val current = state.value
         val role = current.scene.toVisibilityRole() ?: return
         if (current.busyKey != null) return
+        // Fence a usage read still in flight so it cannot clobber the visibility change.
+        usageGeneration++
         val key = "vis:$toolName"
-        set { copy(busyKey = key, notice = null) }
+        // The fenced load will not clear usageLoading, so reset it here; a successful write reloads.
+        set { copy(busyKey = key, usageLoading = false, notice = null) }
         try {
             val existing = api.toolVisibility()
             val next = applyToolVisibilityToggle(existing, role, toolName, enabled)
@@ -502,12 +508,11 @@ internal class SkillsCapabilitiesController(
             set { copy(busyKey = null) }
             throw cancelled
         } catch (error: Exception) {
-            val msg = error.message?.trim()?.ifEmpty { null }
             set {
                 copy(
                     busyKey = null,
                     notice = SettingsNotice(
-                        msg?.let(SettingsText::plain) ?: SettingsText(R.string.assistant_settings_save_failed),
+                        failureSettingsText(error, SettingsText(R.string.assistant_settings_save_failed)),
                         error = true,
                     ),
                 )
@@ -518,7 +523,11 @@ internal class SkillsCapabilitiesController(
     suspend fun resetAllPins() {
         val current = state.value
         if (current.resetting || current.isReadOnly) return
-        set { copy(resetting = true, notice = null) }
+        // Reset clears tool and MCP pins; fence both reads so stale replies cannot restore them.
+        usageGeneration++
+        mcpGeneration++
+        // Fenced loads will not clear these flags, so reset them here; a successful reset reloads both.
+        set { copy(resetting = true, usageLoading = false, mcpLoading = false, notice = null) }
         try {
             val updated = api.updateCapabilityPinning(CapabilityPinUpdate.ResetAll)
             currentCoroutineContext().ensureActive()
@@ -535,12 +544,11 @@ internal class SkillsCapabilitiesController(
             set { copy(resetting = false) }
             throw cancelled
         } catch (error: Exception) {
-            val msg = error.message?.trim()?.ifEmpty { null }
             set {
                 copy(
                     resetting = false,
                     notice = SettingsNotice(
-                        msg?.let(SettingsText::plain) ?: SettingsText(R.string.assistant_settings_save_failed),
+                        failureSettingsText(error, SettingsText(R.string.assistant_settings_save_failed)),
                         error = true,
                     ),
                 )
@@ -556,7 +564,11 @@ internal class SkillsCapabilitiesController(
     suspend fun saveMcpServer(update: McpServerUpdate, clearPinOverride: Boolean = false): String? {
         if (state.value.busyKey != null) return ""
         val key = "mcp:${update.source.wire}:${update.name}"
-        set { copy(busyKey = key, notice = null) }
+        // Fence MCP and usage reads still in flight so stale replies cannot overwrite the save.
+        mcpGeneration++
+        usageGeneration++
+        // Fenced loads will not clear these flags; a successful save reloads usage.
+        set { copy(busyKey = key, mcpLoading = false, usageLoading = false, notice = null) }
         return try {
             val next = api.updateManagedMcpServer(update)
             currentCoroutineContext().ensureActive()
@@ -586,17 +598,16 @@ internal class SkillsCapabilitiesController(
             set { copy(busyKey = null) }
             throw cancelled
         } catch (error: Exception) {
-            val msg = error.message?.trim()?.ifEmpty { null }
             set {
                 copy(
                     busyKey = null,
                     notice = SettingsNotice(
-                        msg?.let(SettingsText::plain) ?: SettingsText(R.string.assistant_cap_mcp_save_failed),
+                        failureSettingsText(error, SettingsText(R.string.assistant_cap_mcp_save_failed)),
                         error = true,
                     ),
                 )
             }
-            msg ?: ""
+            failureDetailReason(error).orEmpty()
         }
     }
 }

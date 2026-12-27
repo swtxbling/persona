@@ -2,6 +2,10 @@ package httpguard
 
 import (
 	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -407,7 +411,25 @@ func h(w http.ResponseWriter) {
 	http.SetCookie(w, c)
 }
 `
-	cookieGuardAssertCounts(t, "zero expires", srcTime, map[CookieGuardKind]int{})
+	// The zero time is ignored by net/http, so it is not a deletion.
+	cookieGuardAssertCounts(t, "zero expires is not deletion", srcTime, map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+		CookieGuardMissingSameSite: 1,
+	})
+
+	pastTime := `package ext
+
+import (
+	"net/http"
+	"time"
+)
+
+func h(w http.ResponseWriter) {
+	c := &http.Cookie{Name: "session", Expires: time.Unix(0, 0)}
+	http.SetCookie(w, c)
+}
+`
+	cookieGuardAssertCounts(t, "nonzero past expires deletes", pastTime, map[CookieGuardKind]int{})
 }
 
 func TestCookieGuardImportAliasesAndShadowing(t *testing.T) {
@@ -595,4 +617,525 @@ func TestCookieGuardBaselineLoadBaseSHA(t *testing.T) {
 	if _, ok := cookieGuardLoadBaselineAtBase(t, dir); ok {
 		t.Fatal("expected missing baseline at commit without file")
 	}
+}
+
+// TestCookieGuardTopLevelSymbolsPrefixed guards the naming contract: every
+// package-level function/method/type/var/const added by cookieguard carries the
+// cookieGuard/CookieGuard prefix. The fmt.Stringer method String is exempt.
+func TestCookieGuardTopLevelSymbolsPrefixed(t *testing.T) {
+	root := cookieGuardFindRepoRoot(t)
+	path := filepath.Join(root, "tools", "httpguard", "cookieguard.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse cookieguard.go: %v", err)
+	}
+	prefixed := func(name string) bool {
+		return strings.HasPrefix(name, "cookieGuard") || strings.HasPrefix(name, "CookieGuard")
+	}
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			// String is the fmt.Stringer interface method and must keep its name.
+			if d.Recv != nil && d.Name.Name == "String" {
+				continue
+			}
+			if !prefixed(d.Name.Name) {
+				t.Errorf("function/method %q must carry the cookieGuard/CookieGuard prefix", d.Name.Name)
+			}
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				switch s := spec.(type) {
+				case *ast.TypeSpec:
+					if !prefixed(s.Name.Name) {
+						t.Errorf("type %q must carry the prefix", s.Name.Name)
+					}
+				case *ast.ValueSpec:
+					for _, name := range s.Names {
+						if !prefixed(name.Name) {
+							t.Errorf("value %q must carry the prefix", name.Name)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestCookieGuardVarNotFolded ensures mutable vars are never constant-folded,
+// even when initialized to true and later assigned false.
+func TestCookieGuardVarNotFolded(t *testing.T) {
+	cookieGuardAssertCounts(t, "var reassigned to false is unknown", cookieGuardHandler(`
+var httpOnly = true
+httpOnly = false
+c := &http.Cookie{Name: "session", HttpOnly: httpOnly, SameSite: http.SameSiteLaxMode}
+http.SetCookie(w, c)`), map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+	})
+
+	// Cyclic const references must not make evaluation loop forever.
+	cyclic := `package ext
+
+import "net/http"
+
+func h(w http.ResponseWriter) {
+	const a = b
+	const b = a
+	c := &http.Cookie{Name: "session", HttpOnly: a, SameSite: http.SameSiteLaxMode}
+	http.SetCookie(w, c)
+}
+`
+	cookieGuardAssertCounts(t, "cyclic const resolves as unknown", cyclic, map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+	})
+}
+
+// TestCookieGuardClosureKeepsOuterCookie verifies a cookie captured by a
+// function literal is still tracked and reported inside the closure.
+func TestCookieGuardClosureKeepsOuterCookie(t *testing.T) {
+	safe := cookieGuardHandler(`
+c := &http.Cookie{Name: "session", HttpOnly: true, SameSite: http.SameSiteLaxMode}
+handle := func(w http.ResponseWriter) {
+	http.SetCookie(w, c)
+}
+_ = handle`)
+	cookieGuardAssertCounts(t, "safe outer cookie in closure", safe, map[CookieGuardKind]int{})
+
+	unsafe := cookieGuardHandler(`
+c := &http.Cookie{Name: "session"}
+handle := func(w http.ResponseWriter) {
+	http.SetCookie(w, c)
+}
+_ = handle`)
+	cookieGuardAssertCounts(t, "unsafe outer cookie in closure", unsafe, map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+		CookieGuardMissingSameSite: 1,
+	})
+}
+
+// TestCookieGuardEqualLengthMultiAssign covers a, b := c1, c2 pairing.
+func TestCookieGuardEqualLengthMultiAssign(t *testing.T) {
+	safe := cookieGuardHandler(`
+c1 := &http.Cookie{Name: "session", HttpOnly: true, SameSite: http.SameSiteLaxMode}
+c2 := &http.Cookie{Name: "sid", HttpOnly: true, SameSite: http.SameSiteStrictMode}
+a, b := c1, c2
+http.SetCookie(w, a)
+http.SetCookie(w, b)`)
+	cookieGuardAssertCounts(t, "paired aliases stay protected", safe, map[CookieGuardKind]int{})
+
+	unsafe := cookieGuardHandler(`
+c1 := &http.Cookie{Name: "session"}
+c2 := &http.Cookie{Name: "sid"}
+a, b := c1, c2
+http.SetCookie(w, a)
+http.SetCookie(w, b)`)
+	cookieGuardAssertCounts(t, "paired aliases reported", unsafe, map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 2,
+		CookieGuardMissingSameSite: 2,
+	})
+}
+
+// TestCookieGuardBranchMergeFalseAndDeletion verifies explicit false survives
+// merging and deletion only counts when every branch deletes the cookie.
+func TestCookieGuardBranchMergeFalseAndDeletion(t *testing.T) {
+	cookieGuardAssertCounts(t, "true/false branches keep explicit false", cookieGuardHandler(`
+c := &http.Cookie{Name: "track", SameSite: http.SameSiteLaxMode}
+if cond {
+	c.HttpOnly = true
+} else {
+	c.HttpOnly = false
+}
+http.SetCookie(w, c)`), map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+	})
+
+	bothDelete := cookieGuardHandler(`
+c := &http.Cookie{Name: "session"}
+if cond {
+	c.MaxAge = -1
+} else {
+	c.MaxAge = -1
+}
+http.SetCookie(w, c)`)
+	cookieGuardAssertCounts(t, "all branches delete via MaxAge", bothDelete, map[CookieGuardKind]int{})
+
+	oneBranchDeletes := cookieGuardHandler(`
+c := &http.Cookie{Name: "session"}
+if cond {
+	c.MaxAge = -1
+}
+http.SetCookie(w, c)`)
+	cookieGuardAssertCounts(t, "one branch deletes is not deletion", oneBranchDeletes, map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+		CookieGuardMissingSameSite: 1,
+	})
+
+	expires := `package ext
+
+import (
+	"net/http"
+	"time"
+)
+
+func h(w http.ResponseWriter) {
+	c := &http.Cookie{Name: "session"}
+	if cond {
+		c.Expires = time.Unix(0, 0)
+	} else {
+		c.Expires = time.Unix(0, 0)
+	}
+	http.SetCookie(w, c)
+}
+`
+	cookieGuardAssertCounts(t, "all branches expire", expires, map[CookieGuardKind]int{})
+}
+
+// TestCookieGuardSensitiveNameBeatsUIWord ensures a session-ish name containing
+// a UI keyword is still treated as sensitive.
+func TestCookieGuardSensitiveNameBeatsUIWord(t *testing.T) {
+	cookieGuardAssertCounts(t, "session_pref is sensitive", cookieGuardHandler(`
+c := &http.Cookie{Name: "session_pref", HttpOnly: false, SameSite: http.SameSiteLaxMode}
+http.SetCookie(w, c)`), map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+	})
+}
+
+// TestCookieGuardWriterNamedR verifies an http.ResponseWriter parameter named r
+// is still recognized as a response writer, not a request.
+func TestCookieGuardWriterNamedR(t *testing.T) {
+	src := `package ext
+
+import "net/http"
+
+func h(r http.ResponseWriter) {
+	r.Header().Set("Set-Cookie", "session=abc; HttpOnly; SameSite=Lax")
+}
+`
+	cookieGuardAssertCounts(t, "writer named r", src, map[CookieGuardKind]int{})
+}
+
+// TestCookieGuardHeaderInvalidSameSite validates empty/unknown SameSite values.
+func TestCookieGuardHeaderInvalidSameSite(t *testing.T) {
+	cookieGuardAssertCounts(t, "empty samesite", cookieGuardHandler(`
+w.Header().Set("Set-Cookie", "session=abc; HttpOnly; SameSite=")`), map[CookieGuardKind]int{
+		CookieGuardHeaderMissingFlags: 1,
+	})
+	cookieGuardAssertCounts(t, "unknown samesite", cookieGuardHandler(`
+w.Header().Set("Set-Cookie", "session=abc; HttpOnly; SameSite=weird")`), map[CookieGuardKind]int{
+		CookieGuardHeaderMissingFlags: 1,
+	})
+	cookieGuardAssertCounts(t, "valid lax samesite", cookieGuardHandler(`
+w.Header().Set("Set-Cookie", "session=abc; HttpOnly; SameSite=Lax")`), map[CookieGuardKind]int{})
+}
+
+// TestCookieGuardHeaderSprintfSkeleton recovers attributes from fmt.Sprintf.
+func TestCookieGuardHeaderSprintfSkeleton(t *testing.T) {
+	src := `package ext
+
+import (
+	"fmt"
+	"net/http"
+)
+
+func h(w http.ResponseWriter) {
+	token := "x"
+	w.Header().Set("Set-Cookie", fmt.Sprintf("session=%s; HttpOnly", token))
+}
+`
+	cookieGuardAssertCounts(t, "sprintf missing samesite", src, map[CookieGuardKind]int{
+		CookieGuardHeaderMissingFlags: 1,
+	})
+}
+
+// TestCookieGuardPointerAliasShared verifies pointer cookies share state through
+// aliases, while value cookies copy like Go assignment.
+func TestCookieGuardPointerAliasShared(t *testing.T) {
+	// Mutating an alias propagates to the original pointer sink.
+	falseViaAlias := cookieGuardHandler(`
+c := &http.Cookie{Name: "session", HttpOnly: true, SameSite: http.SameSiteLaxMode}
+d := c
+d.HttpOnly = false
+http.SetCookie(w, c)`)
+	cookieGuardAssertCounts(t, "alias false propagates", falseViaAlias, map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+	})
+
+	// Making an alias safe also protects the shared pointer cookie.
+	safeViaAlias := cookieGuardHandler(`
+c := &http.Cookie{Name: "session"}
+d := c
+d.HttpOnly = true
+d.SameSite = http.SameSiteLaxMode
+http.SetCookie(w, c)`)
+	cookieGuardAssertCounts(t, "alias safe propagates", safeViaAlias, map[CookieGuardKind]int{})
+
+	// Aliases stay shared inside a cloned branch when the sink is in the branch.
+	insideBranch := cookieGuardHandler(`
+c := &http.Cookie{Name: "session"}
+d := c
+if cond {
+	d.HttpOnly = true
+	d.SameSite = http.SameSiteLaxMode
+	http.SetCookie(w, c)
+}`)
+	cookieGuardAssertCounts(t, "branch clone keeps alias sharing", insideBranch, map[CookieGuardKind]int{})
+
+	// A value cookie is copied, so the original is not changed by its alias.
+	valueCopy := cookieGuardHandler(`
+c := http.Cookie{Name: "session"}
+d := c
+d.HttpOnly = true
+d.SameSite = http.SameSiteLaxMode
+http.SetCookie(w, c)`)
+	cookieGuardAssertCounts(t, "value cookie aliases copy", valueCopy, map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+		CookieGuardMissingSameSite: 1,
+	})
+}
+
+// TestCookieGuardMaxAgeExpiresPrecedence separates MaxAge and Expires state and
+// applies RFC 6265 precedence.
+func TestCookieGuardMaxAgeExpiresPrecedence(t *testing.T) {
+	expired := `package ext
+
+import (
+	"net/http"
+	"time"
+)
+
+func h(w http.ResponseWriter) {
+	c := &http.Cookie{Name: "session", Expires: time.Unix(0, 0), MaxAge: 3600}
+	http.SetCookie(w, c)
+}
+`
+	// Positive MaxAge wins over a past Expires, so the cookie is not a deletion.
+	cookieGuardAssertCounts(t, "positive maxage overrides past expires", expired, map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+		CookieGuardMissingSameSite: 1,
+	})
+
+	reassigned := cookieGuardHandler(`
+c := &http.Cookie{Name: "session"}
+c.MaxAge = -1
+c.MaxAge = 3600
+http.SetCookie(w, c)`)
+	// The final positive MaxAge means the cookie is kept, not deleted.
+	cookieGuardAssertCounts(t, "maxage reassigned positive", reassigned, map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+		CookieGuardMissingSameSite: 1,
+	})
+
+	negativeThenExpires := `package ext
+
+import (
+	"net/http"
+	"time"
+)
+
+func h(w http.ResponseWriter) {
+	c := &http.Cookie{Name: "session", Expires: time.Unix(0, 0)}
+	c.MaxAge = -1
+	http.SetCookie(w, c)
+}
+`
+	cookieGuardAssertCounts(t, "negative maxage still deletes", negativeThenExpires, map[CookieGuardKind]int{})
+}
+
+// TestCookieGuardContainerSessionNames covers framework session cookie names
+// whose "session" substring has a leading letter boundary.
+func TestCookieGuardContainerSessionNames(t *testing.T) {
+	for _, name := range []string{"JSESSIONID", "PHPSESSID", "ASPSESSIONID", "ASP.NET_SessionId"} {
+		src := cookieGuardHandler(`
+c := &http.Cookie{Name: ` + "`" + name + "`" + `, SameSite: http.SameSiteLaxMode}
+http.SetCookie(w, c)`)
+		if findings := cookieGuardScanSrc(t, src); cookieGuardKindCounts(findings)[CookieGuardMissingHttpOnly] != 1 {
+			t.Errorf("container session name %q: expected missing_httponly, got %+v", name, findings)
+		}
+	}
+}
+
+// TestCookieGuardHeaderMaxAgeWinsExpires checks raw header precedence.
+func TestCookieGuardHeaderMaxAgeWinsExpires(t *testing.T) {
+	src := cookieGuardHandler(`
+w.Header().Set("Set-Cookie", "session=; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT")`)
+	// Positive Max-Age overrides the past Expires: not a deletion, so missing
+	// attributes are still reported.
+	cookieGuardAssertCounts(t, "header positive maxage overrides expires", src, map[CookieGuardKind]int{
+		CookieGuardHeaderMissingFlags: 1,
+	})
+}
+
+// TestCookieGuardReviewScenarios encodes the exact examples from the eleven
+// ma-review comments so each finding stays fixed.
+func TestCookieGuardReviewScenarios(t *testing.T) {
+	// #5 a UI-looking prefix must not exempt a sensitive session name.
+	cookieGuardAssertCounts(t, "ui_session sensitive", cookieGuardHandler(`
+c := &http.Cookie{Name: "ui_session", SameSite: http.SameSiteLaxMode}
+http.SetCookie(w, c)`), map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+	})
+
+	// #7 SameSite=Default is invalid in a raw header.
+	cookieGuardAssertCounts(t, "header default samesite invalid", cookieGuardHandler(`
+w.Header().Set("Set-Cookie", "session=abc; HttpOnly; SameSite=Default")`), map[CookieGuardKind]int{
+		CookieGuardHeaderMissingFlags: 1,
+	})
+
+	// #8 explicit false only inside one branch on a non-sensitive name is
+	// retained after the merge and reported.
+	cookieGuardAssertCounts(t, "one-sided false keeps explicit false", cookieGuardHandler(`
+c := &http.Cookie{Name: "track", HttpOnly: true, SameSite: http.SameSiteLaxMode}
+if cond {
+	c.HttpOnly = false
+}
+http.SetCookie(w, c)`), map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+	})
+
+	// #9 equal-length multi-RHS assignment replaces a stale safe cookie state.
+	cookieGuardAssertCounts(t, "paired new cookie overwrites safe state", cookieGuardHandler(`
+c := &http.Cookie{Name: "session", HttpOnly: true, SameSite: http.SameSiteLaxMode}
+var x int
+c, x = new(http.Cookie), 1
+http.SetCookie(w, c)`), map[CookieGuardKind]int{
+		CookieGuardMissingSameSite: 1,
+	})
+	cookieGuardAssertCounts(t, "paired named literal overwrites safe state", cookieGuardHandler(`
+c := &http.Cookie{Name: "session", HttpOnly: true, SameSite: http.SameSiteLaxMode}
+var x int
+c, x = &http.Cookie{Name: "sid"}, 1
+http.SetCookie(w, c)`), map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+		CookieGuardMissingSameSite: 1,
+	})
+
+	// #11 a writer parameter named req must be scanned by type, not name.
+	writerReq := `package ext
+
+import "net/http"
+
+func h(req http.ResponseWriter) {
+	req.Header().Set("Set-Cookie", "session=abc; HttpOnly; SameSite=Lax")
+}
+`
+	cookieGuardAssertCounts(t, "writer named req", writerReq, map[CookieGuardKind]int{})
+}
+
+// TestCookieGuardMergeMissingBranchDegrades checks that an object absent from
+// any path degrades to a fully unknown cookie.
+func TestCookieGuardMergeMissingBranchDegrades(t *testing.T) {
+	a := &ast.Object{Kind: ast.Var, Name: "a"}
+	base := map[*ast.Object]*cookieGuardCookie{
+		a: {name: "session", hasName: true, httpOnly: cookieGuardTriTrue, sameSite: cookieGuardSameLax},
+	}
+	got := cookieGuardMergeStates(base, map[*ast.Object]*cookieGuardCookie{})
+	c := got[a]
+	if c == nil || c.hasName || c.httpOnly != cookieGuardTriUnknown || c.sameSite != cookieGuardSameDefault {
+		t.Fatalf("expected degraded unknown cookie, got %+v", c)
+	}
+}
+
+// TestCookieGuardMergeAliasRetentionAndBreak checks alias sharing is kept only
+// when every path still shares one pointer, and that reassignment in one branch
+// does not contaminate the other alias.
+func TestCookieGuardMergeAliasRetentionAndBreak(t *testing.T) {
+	a := &ast.Object{Kind: ast.Var, Name: "a"}
+	b := &ast.Object{Kind: ast.Var, Name: "b"}
+
+	safe := &cookieGuardCookie{name: "session", hasName: true, httpOnly: cookieGuardTriTrue, sameSite: cookieGuardSameLax}
+	other := &cookieGuardCookie{name: "session", hasName: true}
+	base := map[*ast.Object]*cookieGuardCookie{a: safe, b: safe}
+	sharedBranch := map[*ast.Object]*cookieGuardCookie{a: safe, b: safe}
+	kept := cookieGuardMergeStates(base, sharedBranch)
+	if kept[a] != kept[b] {
+		t.Fatal("aliases shared on every path must remain one merged pointer")
+	}
+
+	// a is reassigned to a different cookie in the branch; b keeps its state.
+	branch := map[*ast.Object]*cookieGuardCookie{a: other, b: safe}
+	for i := 0; i < 200; i++ {
+		got := cookieGuardMergeStates(base, branch)
+		if got[a] == got[b] {
+			t.Fatalf("iteration %d: broken aliases must not share a merged pointer", i)
+		}
+		if got[b].httpOnly != cookieGuardTriTrue {
+			t.Fatalf("iteration %d: b state must not be contaminated by a's reassignment (%+v)", i, got[b])
+		}
+		if got[a].httpOnly != cookieGuardTriUnknown {
+			t.Fatalf("iteration %d: reassigned a should merge to unknown (%+v)", i, got[a])
+		}
+	}
+}
+
+// TestCookieGuardBranchFieldDoesNotSurviveElse verifies a field assigned only
+// in then is not treated as safe after an else that never assigns it.
+func TestCookieGuardBranchFieldDoesNotSurviveElse(t *testing.T) {
+	cookieGuardAssertCounts(t, "then-only HttpOnly not safe after merge", cookieGuardHandler(`
+c := &http.Cookie{Name: "session"}
+if cond {
+	c.HttpOnly = true
+} else {
+	c.SameSite = http.SameSiteLaxMode
+}
+http.SetCookie(w, c)`), map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+		CookieGuardMissingSameSite: 1,
+	})
+}
+
+// TestCookieGuardAliasReassignmentSink separates the original and the
+// reassigned alias after a branch.
+func TestCookieGuardAliasReassignmentSink(t *testing.T) {
+	sinkOriginal := cookieGuardHandler(`
+c := &http.Cookie{Name: "session", HttpOnly: true, SameSite: http.SameSiteLaxMode}
+d := c
+if cond {
+	d = &http.Cookie{Name: "session"}
+}
+http.SetCookie(w, c)`)
+	cookieGuardAssertCounts(t, "original pointer stays safe", sinkOriginal, map[CookieGuardKind]int{})
+
+	sinkAlias := cookieGuardHandler(`
+c := &http.Cookie{Name: "session", HttpOnly: true, SameSite: http.SameSiteLaxMode}
+d := c
+if cond {
+	d = &http.Cookie{Name: "session"}
+}
+http.SetCookie(w, d)`)
+	cookieGuardAssertCounts(t, "reassigned alias is unsafe", sinkAlias, map[CookieGuardKind]int{
+		CookieGuardMissingHttpOnly: 1,
+		CookieGuardMissingSameSite: 1,
+	})
+
+	// Repeated scans must produce identical findings regardless of map order.
+	src := sinkAlias
+	var first string
+	for i := 0; i < 100; i++ {
+		findings := cookieGuardScanSrc(t, src)
+		got := cookieGuardKindCounts(findings)
+		line := fmt.Sprintf("%v", got)
+		if first == "" {
+			first = line
+		} else if line != first {
+			t.Fatalf("non-deterministic findings: %s vs %s", first, line)
+		}
+	}
+}
+
+// TestCookieGuardTimeDateMonthConstant recognizes time.January..December in
+// time.Date so a past date with a named month constant is detected.
+func TestCookieGuardTimeDateMonthConstant(t *testing.T) {
+	src := `package ext
+
+import (
+	"net/http"
+	"time"
+)
+
+func h(w http.ResponseWriter) {
+	c := &http.Cookie{Name: "session", Expires: time.Date(1970, time.January, 1, 0, 0, 0, 0, time.UTC)}
+	http.SetCookie(w, c)
+}
+`
+	cookieGuardAssertCounts(t, "time.Date with January is past deletion", src, map[CookieGuardKind]int{})
 }

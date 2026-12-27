@@ -7,6 +7,10 @@ nonisolated struct LauncherView: Codable, Identifiable, Hashable, Sendable {
     var name: String
     var source: String // zshrc (an rc file's) | path | persona | agy | builtin
     var baseURL: String?
+    /// Base URL computers other than the Persona server's own receive (models_launchers_baseurl.go).
+    var remoteBaseURL: String? = nil
+    /// Per-computer Base URL overrides keyed by machine ID (models_launchers_baseurl.go).
+    var machineBaseURLs: [String: String]? = nil
     var model: String?
     var smallModel: String?
     /// Subagents (workflows, multi-agent runs): "" follows the model.
@@ -98,7 +102,8 @@ nonisolated struct LauncherView: Codable, Identifiable, Hashable, Sendable {
         case keyReference = "key_reference", machineKeyReferences = "machine_key_references"
         case viaMachine = "via_machine"
         case defaultPermissionMode = "default_permission_mode"
-        case baseURL = "base_url", smallModel = "small_model", hasKey = "has_key"
+        case baseURL = "base_url", remoteBaseURL = "remote_base_url", machineBaseURLs = "machine_base_urls"
+        case smallModel = "small_model", hasKey = "has_key"
         case subagentModel = "subagent_model", customModel = "custom_model"
         case customModelName = "custom_model_name", customModelDescription = "custom_model_description"
         case opusModel = "opus_model", sonnetModel = "sonnet_model", haikuModel = "haiku_model", fableModel = "fable_model"
@@ -286,12 +291,19 @@ nonisolated struct LauncherInput: Encodable, Sendable {
     var machineKeyReferences: [String: String]? = nil
     /// Send Through (kind api): a computer's id, "" the hub itself; nil keeps what the hub has.
     var viaMachine: String? = nil
+    /// Base URL computers other than the Persona server's own receive (models_launchers_baseurl.go): nil keeps what
+    /// is stored, "" clears it.
+    var remoteBaseURL: String? = nil
+    /// Per-computer Base URL overrides (models_launchers_baseurl.go): nil keeps what is stored; "" removes that
+    /// computer's override.
+    var machineBaseURLs: [String: String]? = nil
     enum CodingKeys: String, CodingKey {
         case name, model, args, kind, agent, api, preset, auth, models, headers, env, proxy, effort, assign, share, delivery
         case scopeMachines = "scope_machines", ownService = "own_service", machineKeys = "machine_keys", viaMachine = "via_machine"
         case apiKeyReference = "api_key_reference", machineKeyReferences = "machine_key_references"
         case displayName = "display_name"
-        case baseURL = "base_url", smallModel = "small_model", apiKey = "api_key"
+        case baseURL = "base_url", remoteBaseURL = "remote_base_url", machineBaseURLs = "machine_base_urls"
+        case smallModel = "small_model", apiKey = "api_key"
         case subagentModel = "subagent_model", customModel = "custom_model"
         case customModelName = "custom_model_name", customModelDescription = "custom_model_description"
         case opusModel = "opus_model", sonnetModel = "sonnet_model", haikuModel = "haiku_model", fableModel = "fable_model"

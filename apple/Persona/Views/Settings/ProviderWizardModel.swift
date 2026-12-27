@@ -134,6 +134,8 @@ enum LauncherName {
     /// Where it runs and when its key travels (#2333, `ProviderComputersPage`): a stored provider's as it opened, else
     /// the hub's defaults. Only fields that differ from what it opened with are sent (`ProviderScopeForm.fields`).
     var scope = ProviderScopeForm()
+    /// Cross-computer and per-computer Base URL overrides (`models_launchers_baseurl.go`).
+    var remoteURLs = ProviderRemoteBaseURLsForm()
 
     private(set) var testing = false
     private(set) var test: LauncherProbeResult?
@@ -245,6 +247,7 @@ enum LauncherName {
         compactWindow = Self.number(e.compactWindow)
         maxContext = Self.number(e.maxContext)
         if let s = ProviderScopeForm(view: e) { scope = s }
+        remoteURLs = ProviderRemoteBaseURLsForm(view: e)
     }
 
     /// A provider draft from an import link (#5428), pre-filled as if typed: still a new provider, so Save adds rather
@@ -277,6 +280,7 @@ enum LauncherName {
         maxContext = Self.number(p.maxContext)
         headers = p.headers ?? ""
         env = p.env ?? ""
+        remoteURLs = ProviderRemoteBaseURLsForm()
     }
 
     /// Only the user's chosen part of a paste is applied to an existing provider's edit form.
@@ -359,12 +363,25 @@ enum LauncherName {
         !trimmedName.isEmpty && nameProblem == nil && URL(string: address)?.host() != nil && (!key.isEmpty || hasStoredKey)
     }
 
+    var providerAPI: String? { existing?.api ?? imported?.api ?? "messages" }
+    var savedMachineBaseURLIDs: Set<String> { ProviderRemoteBaseURLsForm.savedIDs(from: existing) }
+    var supportsRemoteBaseURLs: Bool { remoteURLs.supports(kind: providerKind, api: providerAPI, old: existing) }
+    var isLoopbackBaseURL: Bool { supportsRemoteBaseURLs && ProviderRemoteBaseURLsForm.isLoopbackBaseURL(address) }
+    var needsLoopbackRemoteHint: Bool { remoteURLs.needsLoopbackHint(kind: providerKind, api: providerAPI, baseURL: address, old: existing) }
+    var shouldInitiallyExpandRemoteURLs: Bool { remoteURLs.shouldInitiallyExpand(kind: providerKind, api: providerAPI, baseURL: address, old: existing) }
+    var remoteBaseURLsProblem: String? { supportsRemoteBaseURLs ? remoteURLs.problem(savedIDs: savedMachineBaseURLIDs) : nil }
+    /// Connect can proceed to Choose Models: base connection fields and cross-computer address fields are valid.
+    var canContinueConnect: Bool { connectionReady && remoteBaseURLsProblem == nil }
+
     /// The model Test Connection asks for: the default, else the first picked or listed.
     var testModel: String { [defaultModel, models.first?.id ?? "", discovered.first?.id ?? ""].first { !$0.isEmpty } ?? "" }
 
     var canTest: Bool { connectionReady && !testModel.isEmpty && !testing && !referencePending }
 
-    var canSave: Bool { connectionReady && models.contains { $0.id == defaultModel } && proxyProblem == nil && scopeProblem == nil && !saving }
+    var canSave: Bool {
+        connectionReady && remoteBaseURLsProblem == nil && models.contains { $0.id == defaultModel }
+            && proxyProblem == nil && scopeProblem == nil && !saving
+    }
 
     /// What the models step lists: the picked ones, then the rest of what the gateway serves.
     var choices: [ProviderModel] {
@@ -508,6 +525,7 @@ enum LauncherName {
         if isNew, let displayName = imported?.displayName, !displayName.isEmpty { input.displayName = displayName }
         if isNew { input.agent = imported?.agent }
         if scopeShown { scope.apply(to: &input, old: e, machines: deps.machines(), kind: input.kind ?? "launcher") }
+        if supportsRemoteBaseURLs { remoteURLs.apply(to: &input, old: e) }
         if isAPI, viaMachine != (e?.viaMachine ?? "") { input.viaMachine = viaMachine }
         return input
     }

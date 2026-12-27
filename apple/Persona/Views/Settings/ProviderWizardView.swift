@@ -52,6 +52,8 @@ struct ProviderWizard: View {
     @State private var expanded: String?
     @State private var newModel = ""
     @State private var showAdvanced = false
+    /// The Connect step's cross-computer Base URLs section, open.
+    @State private var showRemoteURLs = false
     /// The first step's Advanced (import, other ways), open.
     @State private var showPickAdvanced = false
     /// The preset's More Options (name, display name, model), open.
@@ -76,7 +78,9 @@ struct ProviderWizard: View {
         let first = start ?? (existing == nil ? .pick : .connect)
         self.start = first
         _step = State(initialValue: first)
-        _wizard = State(initialValue: wizard ?? ProviderWizardModel(existing: existing))
+        let initialWizard = wizard ?? ProviderWizardModel(existing: existing)
+        _wizard = State(initialValue: initialWizard)
+        _showRemoteURLs = State(initialValue: initialWizard.shouldInitiallyExpandRemoteURLs)
         _imports = State(initialValue: imports ?? LauncherImportModel())
     }
 
@@ -114,6 +118,9 @@ struct ProviderWizard: View {
                 }
                 .onChange(of: activeOwner) { _, _ in
                     if pasteOwner != nil || imports.alias != nil { dismiss() }
+                }
+                .onChange(of: wizard.isLoopbackBaseURL) { old, now in
+                    if now && !old { showRemoteURLs = true }
                 }
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
@@ -202,7 +209,7 @@ struct ProviderWizard: View {
                 .accessibilityIdentifier("wizard.paste.continue")
         } else if step == .connect {
             Button("Next [Inbox Line acfc4e]") { Task { await toModels() } }.lineLimit(1)
-                .disabled(!wizard.connectionReady || wizard.discovering)
+                .disabled(!wizard.canContinueConnect || wizard.discovering)
                 .accessibilityIdentifier("wizard.next")
         } else {
             Button("Import") { Task { await runImport() } }.lineLimit(1)
@@ -241,6 +248,7 @@ struct ProviderWizard: View {
     private func back() {
         if step == pasteStart {
             wizard = ProviderWizardModel()
+            showRemoteURLs = false
             pasteStart = nil
             step = .paste
             return
@@ -284,6 +292,7 @@ struct ProviderWizard: View {
         let form = ProviderWizardModel(existing: existing)
         form.applyPaste(draft, action: action)
         wizard = form
+        showRemoteURLs = form.shouldInitiallyExpandRemoteURLs
         pasteStart = next
         step = next
     }
@@ -808,6 +817,18 @@ struct ProviderWizard: View {
             case (false, false): Text(String(localized: "Choose Bearer if the gateway only accepts Authorization: Bearer (ANTHROPIC_AUTH_TOKEN). The key is stored encrypted on the hub and never sent back to apps."))
             case (false, true): Text(String(localized: "Choose Bearer if the gateway only accepts Authorization: Bearer (ANTHROPIC_AUTH_TOKEN). The hub keeps only the reference and fetches the key from its provider when it's needed."))
             }
+        }
+        if wizard.supportsRemoteBaseURLs {
+            ProviderRemoteBaseURLsSection(
+                form: $wizard.remoteURLs,
+                baseURL: wizard.address,
+                kind: wizard.providerKind,
+                api: wizard.providerAPI,
+                old: wizard.existing,
+                machines: requestScope.machines(model),
+                savedMachineURLIDs: wizard.savedMachineBaseURLIDs,
+                isExpanded: $showRemoteURLs
+            )
         }
         if wizard.isAPI {
             Section {

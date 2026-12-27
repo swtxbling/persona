@@ -482,6 +482,28 @@ struct ModelLauncherDetailView: View {
                     // A ~/.zshrc launcher's gateway and models are in the sections it was probed into below.
                     if l.managed || (l.details ?? [:]).isEmpty {
                         if let u = l.baseURL, !u.isEmpty { mono("Base URL", u) }
+                        if let remote = l.remoteBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines), !remote.isEmpty {
+                            mono("Other computers", remote)
+                                .accessibilityIdentifier("launcher.remoteBaseURL")
+                        }
+                        let machineOverrides = ProviderRemoteBaseURLsForm.detailEntries(from: l) { model.machine(model.hubRef($0))?.name ?? $0 }
+                        if !machineOverrides.isEmpty {
+                            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                                Text("Per-computer addresses")
+                                ForEach(machineOverrides) { entry in
+                                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                                        Text(entry.label)
+                                            .font(Theme.Font.labelStrong)
+                                            .foregroundStyle(.secondary)
+                                        Text(entry.url)
+                                            .font(Theme.Font.body.monospaced())
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, Theme.Space.xxs)
+                            .accessibilityIdentifier("launcher.machineBaseURLs")
+                        }
                         if let m = l.model, !m.isEmpty { mono("Model [Assistant View c98e11]", m) }
                     }
                     if let s = l.smallModel, !s.isEmpty { mono("Small Model", s) }
@@ -822,16 +844,27 @@ struct LauncherEditor: View {
     @State private var fromExtension = false
     /// Where it runs and when its key travels (#2333): only on a hub that takes scopes (a stored provider it returned one for).
     @State private var scope = ProviderScopeForm()
+    /// Cross-computer and per-computer Base URL overrides (`models_launchers_baseurl.go`).
+    @State private var remoteURLs = ProviderRemoteBaseURLsForm()
+    @State private var showRemoteURLs = false
 
     private var isNew: Bool { existing == nil }
     private var usesPreset: Bool { isNew && fromExtension && !presets.presets.isEmpty }
     private var scopeShown: Bool { existing.map { $0.share != nil } ?? model.hubFeatures.contains(ProviderScopeForm.feature) }
     /// The Responses API always takes the key as Bearer: nothing to choose.
     private var usesResponses: Bool { kind == "api" && protocolName == "responses" }
+    private var effectiveAPI: String { kind == "api" ? protocolName : "messages" }
+    private var savedMachineBaseURLIDs: Set<String> { ProviderRemoteBaseURLsForm.savedIDs(from: existing) }
+    private var supportsRemoteBaseURLs: Bool { remoteURLs.supports(kind: kind, api: effectiveAPI, old: existing) }
+    private var isLoopbackBaseURL: Bool { supportsRemoteBaseURLs && ProviderRemoteBaseURLsForm.isLoopbackBaseURL(baseURL) }
+    private var remoteBaseURLsProblem: String? {
+        supportsRemoteBaseURLs ? remoteURLs.problem(savedIDs: savedMachineBaseURLIDs) : nil
+    }
     /// What was typed in either form (a preset's model is filled in as it loads, so it does not count).
     private var fields: [String] {
         [name, baseURL, apiKey, modelName, smallModel, subagentModel, customModel, customModelName, customModelDescription, args, kind,
-         protocolName, auth, presets.name, presets.apiKey]
+         protocolName, auth, presets.name, presets.apiKey, remoteURLs.remoteBaseURL]
+            + remoteURLs.machineBaseURLs.map { "\($0.machineID)=\($0.url)" }
     }
 
     var body: some View {
@@ -861,9 +894,12 @@ struct LauncherEditor: View {
                 SheetConfirm(id: "launcher-save",
                              disabled: usesPreset ? !presets.canSave
                                  : saving || name.isEmpty || baseURL.isEmpty || modelName.isEmpty || (isNew && apiKey.isEmpty)
-                                   || (scopeShown && scope.problem != nil)) {
+                                   || (scopeShown && scope.problem != nil) || remoteBaseURLsProblem != nil) {
                     Task { usesPreset ? await savePreset() : await save() }
                 }
+            }
+            .onChange(of: isLoopbackBaseURL) { old, now in
+                if now && !old { showRemoteURLs = true }
             }
             .task {
                 guard isNew else { return }
@@ -889,6 +925,10 @@ struct LauncherEditor: View {
                 auth = e.bearerAuth ? "bearer" : "api_key"
                 keyByReference = e.keyReference != nil
                 if let s = ProviderScopeForm(view: e) { scope = s }
+                if opened == nil {
+                    remoteURLs = ProviderRemoteBaseURLsForm(view: e)
+                    showRemoteURLs = remoteURLs.shouldInitiallyExpand(kind: kind, api: effectiveAPI, baseURL: baseURL, old: e)
+                }
             }
         }
     }
@@ -935,6 +975,18 @@ struct LauncherEditor: View {
             case (false, false): Text(String(localized: "Enter an address compatible with the selected protocol. The key is stored encrypted on the hub and never sent back to clients. Choose Bearer if the gateway only accepts Authorization: Bearer (ANTHROPIC_AUTH_TOKEN)."))
             case (false, true): Text(String(localized: "Enter an address compatible with the selected protocol. The hub keeps only the reference and fetches the key from its provider when it's needed. Choose Bearer if the gateway only accepts Authorization: Bearer (ANTHROPIC_AUTH_TOKEN)."))
             }
+        }
+        if supportsRemoteBaseURLs {
+            ProviderRemoteBaseURLsSection(
+                form: $remoteURLs,
+                baseURL: baseURL,
+                kind: kind,
+                api: effectiveAPI,
+                old: existing,
+                machines: requestScope.machines(model),
+                savedMachineURLIDs: savedMachineBaseURLIDs,
+                isExpanded: $showRemoteURLs
+            )
         }
         Section {
             TextField(String(localized: "Default Model"), text: $modelName).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -995,6 +1047,7 @@ struct LauncherEditor: View {
                                   api: kind == "api" ? protocolName : "messages",
                                   apiKeyReference: keyByReference && !apiKey.isEmpty ? apiKey : nil, auth: usesResponses ? "api_key" : auth)
         if scopeShown { scope.apply(to: &input, old: existing, machines: requestScope.machines(model), kind: kind) }
+        if supportsRemoteBaseURLs { remoteURLs.apply(to: &input, old: existing) }
         do {
             try await api.saveLauncher(input, isNew: isNew)
             model.launchersChanged()
@@ -1114,4 +1167,164 @@ struct LauncherCheckRow: View {
     }
 
     static func seconds(_ ms: Int) -> String { ms >= 10_000 ? String(localized: "\(ms / 1000) s") : String(localized: "\((Double(ms) / 1000).formatted(.number.precision(.fractionLength(1)))) s") }
+}
+
+/// Progressive-disclosure form section for `remote_base_url` and `machine_base_urls` (`models_launchers_baseurl.go`),
+/// shared by `ProviderWizard` and `LauncherEditor` under Settings › Model Providers.
+struct ProviderRemoteBaseURLsSection: View {
+    @Binding var form: ProviderRemoteBaseURLsForm
+    var baseURL: String
+    var kind: String?
+    var api: String?
+    var old: LauncherView? = nil
+    var machines: [Machine]
+    var savedMachineURLIDs: Set<String>
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        let showLoopbackHint = form.needsLoopbackHint(kind: kind, api: api, baseURL: baseURL, old: old)
+        let configured = form.hasConfigured
+        let remoteError = form.remoteProblem
+        let rowProblems = form.rowProblems(savedIDs: savedMachineURLIDs)
+        let hasConfirmedMachines = machines.contains { !$0.isPending }
+
+        Section {
+            if showLoopbackHint {
+                HStack(alignment: .top, spacing: Theme.Space.s) {
+                    ThemedIcon(Theme.Icon.error)
+                        .foregroundStyle(Theme.caution)
+                    Text("This address only works on the computer running the Persona server. To use this provider on other computers, enter a LAN or tunnel address below, or assign an address per computer; otherwise other computers will skip it.")
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.primary)
+                }
+                .padding(.vertical, Theme.Space.xxs)
+                .accessibilityIdentifier("wizard.remoteURLs.loopbackHint")
+            }
+            DisclosureSection(isExpanded: $isExpanded) {
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Text("Address for other computers")
+                        .font(Theme.Font.labelStrong)
+                        .foregroundStyle(.secondary)
+                    TextField("https://…", text: $form.remoteBaseURL)
+                        .font(Theme.Font.body.monospaced())
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityLabel(String(localized: "Address for other computers"))
+                        .accessibilityIdentifier("wizard.remoteBaseURL")
+                    if let remoteError {
+                        Text(remoteError)
+                            .font(Theme.Font.label)
+                            .foregroundStyle(Theme.danger)
+                            .accessibilityIdentifier("wizard.remoteBaseURL.error")
+                    } else {
+                        Text("LAN, tunnel, or public address used by computers other than the Persona server. Leave empty to use the main URL above.")
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, Theme.Space.xxs)
+
+                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                    Text("Per-computer address overrides")
+                        .font(Theme.Font.labelStrong)
+                        .foregroundStyle(.secondary)
+                    Text("Set a dedicated address for a specific computer (such as its own tunnel port). Takes priority over the addresses above.")
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, Theme.Space.xxs)
+
+                ForEach(Array(form.machineBaseURLs.enumerated()), id: \.element.id) { index, row in
+                    let problem = index < rowProblems.count ? rowProblems[index] : ProviderRemoteBaseURLsForm.RowProblem()
+                    machineRow(index: index, row: row, problem: problem)
+                }
+
+                if hasConfirmedMachines {
+                    Button {
+                        form.addRow(machines: machines)
+                    } label: {
+                        Label("Add computer address", systemImage: Theme.Icon.add).lineLimit(1)
+                    }
+                    .accessibilityIdentifier("wizard.machineBaseURLs.add")
+                } else {
+                    Text("No computers are connected yet. Connect a computer to set a per-computer address.")
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.secondary)
+                }
+            } label: {
+                HStack {
+                    Text("Addresses for other computers").lineLimit(1)
+                    Spacer()
+                    if !isExpanded {
+                        Text(configured ? String(localized: "Configured") : String(localized: "Optional"))
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .headerIdentifier("wizard.remoteURLs.toggle")
+        }
+    }
+
+    @ViewBuilder private func machineRow(index: Int, row: MachineBaseURLRow, problem: ProviderRemoteBaseURLsForm.RowProblem) -> some View {
+        let trimmedID = row.machineID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = row.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let options = ProviderRemoteBaseURLsForm.pickerOptions(for: row, machines: machines)
+        let errText = problem.first
+        let clearedSaved = errText == nil && !trimmedID.isEmpty && trimmedURL.isEmpty && savedMachineURLIDs.contains(trimmedID)
+        let machineBinding = Binding<String>(
+            get: { form.machineBaseURLs.first(where: { $0.id == row.id })?.machineID ?? "" },
+            set: { next in
+                guard let idx = form.machineBaseURLs.firstIndex(where: { $0.id == row.id }) else { return }
+                form.machineBaseURLs[idx].machineID = next
+            }
+        )
+        let urlBinding = Binding<String>(
+            get: { form.machineBaseURLs.first(where: { $0.id == row.id })?.url ?? "" },
+            set: { next in
+                guard let idx = form.machineBaseURLs.firstIndex(where: { $0.id == row.id }) else { return }
+                form.machineBaseURLs[idx].url = next
+            }
+        )
+
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            HStack(spacing: Theme.Space.s) {
+                Picker("Computer", selection: machineBinding) {
+                    Text("Choose a computer…").tag("")
+                    ForEach(options) { opt in
+                        Text(opt.label).tag(opt.id)
+                    }
+                }
+                .lineLimit(1)
+                .accessibilityIdentifier("wizard.machineBaseURL.\(index).machine")
+                Button(role: .destructive) {
+                    form.removeRow(id: row.id)
+                } label: {
+                    ThemedIcon(Theme.Icon.close).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(String(localized: "Remove computer address"))
+                .accessibilityIdentifier("wizard.machineBaseURL.\(index).remove")
+            }
+            TextField("https://…", text: urlBinding)
+                .font(Theme.Font.body.monospaced())
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .accessibilityLabel(String(localized: "Address for this computer"))
+                .accessibilityIdentifier("wizard.machineBaseURL.\(index).url")
+            if let errText {
+                Text(errText)
+                    .font(Theme.Font.label)
+                    .foregroundStyle(Theme.danger)
+            } else if clearedSaved {
+                Text("Saving clears this computer's custom address.")
+                    .font(Theme.Font.label)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, Theme.Space.xxs)
+    }
 }

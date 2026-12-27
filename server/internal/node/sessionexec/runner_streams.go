@@ -87,7 +87,7 @@ func (s *RunnerStreams) Hand(i int, seq uint64, b []byte) error {
 	for len(st.data) > 0 && !st.rclosed && !s.closed && !s.halted {
 		s.cond.Wait()
 	}
-	if len(st.data) > 0 {
+	if len(st.data) > 0 || s.halted {
 		return io.ErrClosedPipe
 	}
 	return nil
@@ -103,15 +103,27 @@ func (s *RunnerStreams) CloseWrite() {
 
 // Settle waits until each reader came back from what it was handed, or until the deadline.
 func (s *RunnerStreams) Settle(deadline time.Time) {
-	stop := time.AfterFunc(time.Until(deadline), func() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pending := func() bool {
+		return s.s[0].pending != 0 && !s.s[0].rclosed || s.s[1].pending != 0 && !s.s[1].rclosed
+	}
+	if !pending() {
+		return
+	}
+	d := time.Until(deadline)
+	if d <= 0 {
+		return
+	}
+	expired := false
+	stop := time.AfterFunc(d, func() {
 		s.mu.Lock()
+		expired = true
 		s.cond.Broadcast()
 		s.mu.Unlock()
 	})
 	defer stop.Stop()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for (s.s[0].pending != 0 && !s.s[0].rclosed || s.s[1].pending != 0 && !s.s[1].rclosed) && time.Now().Before(deadline) {
+	for pending() && !expired {
 		s.cond.Wait()
 	}
 }
@@ -120,6 +132,8 @@ func (s *RunnerStreams) Settle(deadline time.Time) {
 func (s *RunnerStreams) Halt() {
 	s.mu.Lock()
 	s.halted = true
+	s.s[0].data = nil
+	s.s[1].data = nil
 	s.cond.Broadcast()
 	s.mu.Unlock()
 }
@@ -160,7 +174,7 @@ func (r *runnerStreamReader) Read(b []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := &s.s[r.i]
-	if len(st.data) == 0 && st.pending != 0 {
+	if len(st.data) == 0 && st.pending != 0 && !s.halted {
 		st.pending = 0 // back for more: everything it was handed is applied
 		s.cond.Broadcast()
 	}

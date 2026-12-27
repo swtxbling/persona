@@ -34,4 +34,20 @@ func BenchmarkStandingWords(b *testing.B) {
 			}
 		})
 	}
+
+	small := &chat{}
+	small.ask("Sort the notes.")
+	small.say("Sorted: three are left.")
+	small.ask("[Orca sent this automation run. No person sent a new message.]\n\nLook at the queue.")
+	small.say("NO_REPLY")
+	smallText := small.b.String()
+	b.Run("small_transcript", func(b *testing.B) {
+		b.SetBytes(int64(len(smallText)))
+		b.ReportAllocs()
+		for b.Loop() {
+			if said, _, _ := StandingWords(strings.NewReader(smallText), int64(len(smallText)), transcript.Meta{}); said != "Sorted: three are left." {
+				b.Fatalf("%+v", said)
+			}
+		}
+	})
 }

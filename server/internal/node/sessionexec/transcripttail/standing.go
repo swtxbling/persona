@@ -108,10 +108,14 @@ func kindOf(line []byte) lineKind {
 // a block at a time. A line is good until the next call. An empty one, and one longer than standingLineMost, is passed
 // over.
 func linesBack(f io.ReaderAt, end, floor, size int64, visit func(line []byte) bool) {
-	if f == nil || visit == nil || end <= floor || size <= 0 {
+	linesBackWithLimit(f, end, floor, size, standingLineMost, visit)
+}
+
+func linesBackWithLimit(f io.ReaderAt, end, floor, size, maxLine int64, visit func(line []byte) bool) {
+	if f == nil || visit == nil || floor < 0 || end <= floor || size <= 0 || maxLine <= 0 {
 		return
 	}
-	buf := make([]byte, size)
+	buf := make([]byte, min(size, end-floor))
 	var rest []byte // the end of the line the block before starts in
 	passing := false
 	for end > floor {
@@ -126,16 +130,20 @@ func linesBack(f io.ReaderAt, end, floor, size int64, visit func(line []byte) bo
 				break
 			}
 			line := block[i+1:]
-			if len(rest) > 0 {
-				line = append(slices.Clone(line), rest...)
+			if passing || int64(len(line))+int64(len(rest)) > maxLine {
 				rest = rest[:0]
-			}
-			if !passing && len(line) > 0 && !visit(line) {
-				return
+			} else {
+				if len(rest) > 0 {
+					line = append(slices.Clone(line), rest...)
+					rest = rest[:0]
+				}
+				if len(line) > 0 && !visit(line) {
+					return
+				}
 			}
 			passing, block = false, block[:i]
 		}
-		if passing = passing || len(rest)+len(block) > standingLineMost; passing {
+		if passing = passing || int64(len(rest))+int64(len(block)) > maxLine; passing {
 			rest = rest[:0]
 		} else {
 			rest = append(slices.Clone(block), rest...)

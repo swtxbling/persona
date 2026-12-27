@@ -161,12 +161,16 @@ func (q *Queue) reserve(id string, wait bool) (func(), chan struct{}) {
 	}
 	mine := make(chan struct{})
 	q.tail[id] = mine
+	released := false
 	return func() {
 		q.mu.Lock()
-		if q.tail[id] == mine {
-			delete(q.tail, id)
+		if !released {
+			released = true
+			if q.tail[id] == mine {
+				delete(q.tail, id)
+			}
+			close(mine)
 		}
-		close(mine)
 		q.mu.Unlock()
 	}, ahead
 }
@@ -252,7 +256,8 @@ func (t *Input) WatchArrival(id string, cancel func()) func() {
 
 func (t *Input) Arrive(id string) func() {
 	t.change(id, 1)
-	return func() { t.change(id, -1) }
+	var once sync.Once
+	return func() { once.Do(func() { t.change(id, -1) }) }
 }
 
 func (t *Input) change(id string, delta int) {
@@ -279,7 +284,10 @@ func (t *Input) Idle(id string, idle time.Duration) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	v := t.activity[id]
-	return v.pending == 0 && t.now().Sub(v.last) >= idle
+	if v.pending != 0 {
+		return false
+	}
+	return idle <= 0 || t.now().Sub(v.last) >= idle
 }
 
 type typedText struct {
@@ -290,17 +298,27 @@ type typedText struct {
 func (t *Input) Typed(pane, text string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	now := t.now()
 	if t.last == nil {
 		t.last = map[string]typedText{}
 	}
-	t.last[pane] = typedText{text, time.Now()}
+	for k, v := range t.last {
+		if elapsed := now.Sub(v.at); elapsed < 0 || elapsed > 5*time.Second {
+			delete(t.last, k)
+		}
+	}
+	t.last[pane] = typedText{text, now}
 }
 
 func (t *Input) Recent(pane string) (string, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	v, ok := t.last[pane]
-	return v.text, ok && time.Since(v.at) <= 5*time.Second
+	if !ok {
+		return "", false
+	}
+	elapsed := t.now().Sub(v.at)
+	return v.text, elapsed >= 0 && elapsed <= 5*time.Second
 }
 
 func (t *Input) Pending(id string) int {

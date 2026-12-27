@@ -3,6 +3,7 @@ package sessionexec
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/sessionhost"
@@ -124,10 +125,12 @@ func (h *ExitHost) Detach(ref sessionhost.Ref) (sessionhost.Cursor, error) {
 // to the next image. Detached runners outside it require explicit reclaim.
 // The caller still owns all processes whose readers did not detach.
 func (h *ExitHost) Result(written bool, outcomes map[string]string) []string {
-	release := h.release
+	release := slices.Clone(h.release)
 	for conv, id := range h.detached {
 		if _, ok := h.cursors[conv]; written && ok {
-			outcomes[id] = "handed_over"
+			if outcomes != nil {
+				outcomes[id] = "handed_over"
+			}
 		} else {
 			release = append(release, string(conv))
 		}

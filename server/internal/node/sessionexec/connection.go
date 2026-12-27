@@ -46,7 +46,7 @@ func (b *Binding[T]) Value() T {
 	return b.value
 }
 
-func (b *Binding[T]) Current() bool { return b != nil && b.ref.current.Load() == b }
+func (b *Binding[T]) Current() bool { return b != nil && b.ref != nil && b.ref.current.Load() == b }
 
 // Generation is the connection's replacement generation, starting at one. A
 // zero binding reports zero.
@@ -58,7 +58,7 @@ func (b *Binding[T]) Generation() uint64 {
 }
 
 func (b *Binding[T]) Release() bool {
-	if b == nil {
+	if b == nil || b.ref == nil {
 		return false
 	}
 	return b.ref.current.CompareAndSwap(b, &Binding[T]{generation: b.generation})

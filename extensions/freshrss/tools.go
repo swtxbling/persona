@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -29,16 +27,8 @@ var actionTools = []tool{
 }
 
 func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(`{}`)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
+	if err := decodeStrictObject(raw, out); err != nil {
 		return fmt.Errorf("invalid arguments: %w", err)
-	}
-	if dec.More() {
-		return errors.New("invalid arguments: trailing JSON value")
 	}
 	return nil
 }
@@ -61,6 +51,7 @@ func articleLink(item article) string {
 }
 
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+	c := a.api()
 	switch name {
 	case "freshrss_articles":
 		var in struct {
@@ -73,8 +64,8 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		if in.View == "" {
 			in.View = "unread"
 		}
-		page, err := a.client.articles(ctx, in.View, in.Continuation)
-		a.record(err)
+		page, err := c.articles(ctx, in.View, in.Continuation)
+		a.recordFor(c, err)
 		if err != nil {
 			return "", err
 		}
@@ -100,8 +91,8 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		if err := decode(raw, &in); err != nil {
 			return "", err
 		}
-		items, err := a.client.subscriptions(ctx)
-		a.record(err)
+		items, err := c.subscriptions(ctx)
+		a.recordFor(c, err)
 		if err != nil {
 			return "", err
 		}

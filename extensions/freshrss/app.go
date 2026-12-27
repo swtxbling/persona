@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,13 +31,29 @@ type hubNotifier interface{ Invalidate(string) error }
 func newApp() *app { return &app{client: newClient("", "", ""), receipts: newWriteStore("")} }
 
 func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
+	if a == nil || in == nil {
+		return nil, errors.New("missing FreshRSS initialization parameters")
+	}
 	var cfg struct {
 		InstanceURL string `json:"instance_url"`
 	}
 	if err := in.Config(&cfg); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(cfg.InstanceURL) == "" && strings.TrimSpace(in.Secrets["api_username"]) == "" && strings.TrimSpace(in.Secrets["api_password"]) == "" {
+	username, password := in.Secrets["api_username"], in.Secrets["api_password"]
+	if strings.TrimSpace(cfg.InstanceURL) == "" && strings.TrimSpace(username) == "" && strings.TrimSpace(password) == "" {
+		// Credentials removed: drop the in-memory client (and its cached session),
+		// close its idle connections and clear any hub notifier so no stale
+		// credential is ever sent.
+		var old *client
+		a.mu.Lock()
+		old = a.client
+		a.client = newClient("", "", "")
+		a.hub = nil
+		a.receipts = newWriteStore("")
+		a.lastOK, a.lastErr = time.Time{}, nil
+		a.mu.Unlock()
+		closeIdleConnections(old)
 		return nil, nil
 	}
 	base, err := instanceURL(cfg.InstanceURL)
@@ -47,16 +64,55 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 	if err != nil {
 		return nil, err
 	}
+	var notifier hubNotifier
+	if hub != nil {
+		notifier = hub
+	}
+	next := newClient(base, username, password)
+	var old *client
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.client, a.hub, a.receipts = newClient(base, in.Secrets["api_username"], in.Secrets["api_password"]), hub, store
+	old = a.client
+	a.client, a.hub, a.receipts = next, notifier, store
+	a.lastOK, a.lastErr = time.Time{}, nil
+	a.mu.Unlock()
+	closeIdleConnections(old)
 	return nil, nil
 }
 
+func closeIdleConnections(c *client) {
+	if c != nil && c.http != nil {
+		c.http.CloseIdleConnections()
+	}
+}
+
+// snapshot returns the initialized dependencies under the read lock so request
+// handlers never race with an init replacement of the client or store.
+func (a *app) snapshot() (*client, hubNotifier, *writeStore) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.client, a.hub, a.receipts
+}
+
+func (a *app) api() *client {
+	c, _, _ := a.snapshot()
+	return c
+}
+
 func instanceURL(raw string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	trimmed := strings.TrimSpace(raw)
+	// Reject raw whitespace, control characters and backslashes before parsing
+	// so encoded CR/LF or host/path confusion cannot smuggle through.
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n\x00\\") {
+		return "", errors.New("FreshRSS API URL must be a clean absolute address")
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", errors.New("FreshRSS API URL must be a clean absolute address")
+	}
+	for _, r := range u.Path {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("FreshRSS API URL must be a clean absolute address")
+		}
 	}
 	if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1")) {
 		return "", errors.New("FreshRSS requires HTTPS except on the local machine")
@@ -65,8 +121,17 @@ func instanceURL(raw string) (string, error) {
 }
 
 func (a *app) record(err error) {
+	a.recordFor(nil, err)
+}
+
+// recordFor only records an error for the client that produced it, so a late
+// failure from a replaced client cannot overwrite the new instance's state.
+func (a *app) recordFor(c *client, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if c != nil && a.client != c {
+		return
+	}
 	if err == nil {
 		a.lastOK, a.lastErr = time.Now(), nil
 	} else {
@@ -77,13 +142,18 @@ func (a *app) record(err error) {
 func (a *app) status() map[string]any {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	c := a.client
 	state := "ok"
-	if a.client.password == "" || a.client.username == "" {
+	if c == nil || c.password == "" || c.username == "" {
 		state = "not_configured"
 	}
 	out := map[string]any{"state": state, "account": "FreshRSS 阅读"}
 	if a.lastErr != nil {
-		out["error"] = clipText(a.lastErr.Error(), 200)
+		message := a.lastErr.Error()
+		if c != nil {
+			message = c.redact(message)
+		}
+		out["error"] = clipText(message, 200)
 		switch {
 		case errors.Is(a.lastErr, errToken):
 			out["state"] = "not_signed_in"
@@ -106,8 +176,8 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		Args         json.RawMessage `json:"args"`
 		RequestID    string          `json:"request_id"`
 	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := decodeStrictEnvelope(raw, &in); err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: "invalid connector parameters"}
 		}
 	}
@@ -132,8 +202,8 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 	case "actions.describe":
 		return describeAction(in.Name, in.Args)
 	case "actions.do":
-		if len(in.RequestID) == 0 || len(in.RequestID) > 128 || strings.TrimSpace(in.RequestID) == "" {
-			return nil, errors.New("actions.do needs a nonempty request_id of at most 128 characters")
+		if err := validRequestID(in.RequestID); err != nil {
+			return nil, err
 		}
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()

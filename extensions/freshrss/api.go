@@ -12,13 +12,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
+
+const maxResponseBody = 4 << 20
 
 var (
 	errToken       = errors.New("FreshRSS rejected the API username or password; check the dedicated API credentials")
 	errUnavailable = errors.New("FreshRSS could not be reached; try again later")
 	errNotFound    = errors.New("FreshRSS could not find that article or feed")
 	errRateLimited = errors.New("FreshRSS rate limit reached; try again later")
+	errRedirect    = errors.New("FreshRSS redirected the request; redirects are not allowed")
 )
 
 type client struct {
@@ -29,9 +34,7 @@ type client struct {
 }
 
 func newClient(base, username, password string) *client {
-	return &client{base: strings.TrimRight(base, "/"), username: strings.TrimSpace(username), password: strings.TrimSpace(password), http: &http.Client{
-		Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	return &client{base: strings.TrimRight(base, "/"), username: strings.TrimSpace(username), password: strings.TrimSpace(password), http: ext.NewSafeHTTPClient(20 * time.Second)}
 }
 
 func (c *client) invalidateAuth(stale string) {
@@ -60,7 +63,7 @@ func (c *client) login(ctx context.Context) (string, bool, error) {
 	req.Header.Set("Accept", "text/plain")
 	res, err := c.http.Do(req)
 	if err != nil {
-		return "", false, fmt.Errorf("%w: %v", errUnavailable, err)
+		return "", false, fmt.Errorf("%w: %s", errUnavailable, c.redact(err.Error()))
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, 8192))
@@ -92,10 +95,15 @@ func (c *client) do(ctx context.Context, method, path string, query, form url.Va
 		return err
 	}
 	if out != nil {
+		if len(data) == 0 {
+			return errors.New("FreshRSS returned an empty response")
+		}
 		if err := json.Unmarshal(data, out); err != nil {
 			return errors.New("FreshRSS returned invalid JSON")
 		}
-	} else if strings.TrimSpace(string(data)) != "OK" && !json.Valid(data) {
+	} else if strings.TrimSpace(string(data)) != "OK" {
+		// The edit-tag write answers plain "OK"; a JSON error body or any other
+		// payload on a 200 is an unexpected outcome, not a confirmed write.
 		return errors.New("FreshRSS returned an unsuccessful operation")
 	}
 	return nil
@@ -137,6 +145,9 @@ func (c *client) doBytes(ctx context.Context, method, path string, query, form u
 	case http.StatusTooManyRequests:
 		return nil, errRateLimited
 	default:
+		if status >= 300 && status < 400 {
+			return nil, errRedirect
+		}
 		return nil, fmt.Errorf("FreshRSS returned HTTP %d", status)
 	}
 }
@@ -160,15 +171,18 @@ func (c *client) doBytesWithAuth(ctx context.Context, auth, method, path string,
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("%w: %v", errUnavailable, err)
+		return nil, 0, fmt.Errorf("%w: %s", errUnavailable, c.redact(err.Error()))
 	}
 	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, 4<<20+1))
-	if err != nil {
-		return nil, 0, errUnavailable
-	}
-	if len(data) > 4<<20 {
+	data, err := ext.ReadBounded(res.Body, maxResponseBody)
+	if errors.Is(err, ext.ErrResponseTooLarge) {
 		return nil, 0, errors.New("FreshRSS returned an oversized response")
+	}
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, 0, fmt.Errorf("%w: %w", errUnavailable, ctxErr)
+		}
+		return nil, 0, errUnavailable
 	}
 	return data, res.StatusCode, nil
 }
@@ -236,4 +250,49 @@ func clipText(text string, limit int) string {
 		return string(r[:max(0, limit-1)]) + "…"
 	}
 	return text
+}
+
+// redact removes proxy or URL userinfo and the configured password from an
+// error string. It scans the original bytes so multibyte runes cannot shift a
+// replacement offset the way a lowercased copy would.
+func (c *client) redact(text string) string {
+	text = redactURLUserinfo(text)
+	if c != nil && c.password != "" {
+		text = strings.ReplaceAll(text, c.password, "[redacted]")
+	}
+	if c != nil && c.auth != "" {
+		text = strings.ReplaceAll(text, c.auth, "[redacted]")
+	}
+	return text
+}
+
+func redactURLUserinfo(text string) string {
+	if !strings.Contains(text, "://") || !strings.Contains(text, "@") {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	for i := 0; i < len(text); {
+		idx := strings.Index(text[i:], "://")
+		if idx < 0 {
+			out.WriteString(text[i:])
+			break
+		}
+		authStart := i + idx + 3
+		out.WriteString(text[i:authStart])
+		rest := text[authStart:]
+		end := strings.IndexAny(rest, "/?# \t\r\n\"'<>()")
+		if end < 0 {
+			end = len(rest)
+		}
+		authority := rest[:end]
+		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+			out.WriteString("[redacted]@")
+			out.WriteString(authority[at+1:])
+		} else {
+			out.WriteString(authority)
+		}
+		i = authStart + end
+	}
+	return out.String()
 }

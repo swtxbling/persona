@@ -33,6 +33,9 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 }
 
 func (a *app) doAction(ctx context.Context, requestID, name string, raw json.RawMessage) (map[string]any, error) {
+	if err := validRequestID(requestID); err != nil {
+		return nil, err
+	}
 	if name != "freshrss_mark_read" {
 		return nil, fmt.Errorf("unknown action %q", name)
 	}
@@ -47,8 +50,12 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 	if err != nil {
 		return nil, err
 	}
-	text, err := a.receipts.commit(requestID, string(keyData), func() (string, error) {
-		if err := a.client.markRead(ctx, in.ItemID); err != nil {
+	c, hub, store := a.snapshot()
+	if store == nil {
+		return nil, errors.New("FreshRSS write receipts are unavailable")
+	}
+	text, err := store.commitContext(ctx, requestID, string(keyData), func() (string, error) {
+		if err := c.markRead(ctx, in.ItemID); err != nil {
 			return "", err
 		}
 		return "Marked FreshRSS article as read", nil
@@ -56,9 +63,9 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 	if err != nil {
 		return nil, err
 	}
-	a.record(nil)
-	if a.hub != nil {
-		_ = a.hub.Invalidate(pageUI)
+	a.recordFor(c, nil)
+	if hub != nil {
+		_ = hub.Invalidate(pageUI)
 	}
 	return map[string]any{"text": text}, nil
 }

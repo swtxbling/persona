@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -34,32 +35,48 @@ var actionTools = []tool{
 }
 
 func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(`{}`)
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		trimmed = []byte(`{}`)
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := checkStrictJSONObject(trimmed, maxArgsBytes, true, true); err != nil {
+		return fmt.Errorf("invalid arguments: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(out); err != nil {
 		return fmt.Errorf("invalid arguments: %w", err)
 	}
-	if dec.More() {
+	if _, err := dec.Token(); err != io.EOF {
 		return errors.New("invalid arguments: trailing JSON value")
 	}
 	return nil
 }
 
+type listToolArgs struct {
+	Skip int `json:"skip"`
+}
+
+type issueToolArgs struct {
+	IssueID string `json:"issue_id"`
+}
+
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
-	var in struct {
-		IssueID string `json:"issue_id"`
-		Skip    int    `json:"skip"`
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if err := decode(raw, &in); err != nil {
-		return "", err
-	}
+	c, _, _, gen := a.snapshot()
 	switch name {
 	case "youtrack_issues":
-		items, err := a.client.issues(ctx, in.Skip)
-		a.record(err)
+		var in listToolArgs
+		if err := decode(raw, &in); err != nil {
+			return "", err
+		}
+		if c == nil {
+			return "", errNotConfigured
+		}
+		items, err := c.issues(ctx, in.Skip)
+		a.record(gen, err)
 		if err != nil {
 			return "", err
 		}
@@ -75,19 +92,33 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		}
 		return clipText(b.String(), 90000), nil
 	case "youtrack_issue":
-		item, err := a.client.issue(ctx, in.IssueID)
-		a.record(err)
+		var in issueToolArgs
+		if err := decode(raw, &in); err != nil {
+			return "", err
+		}
+		if c == nil {
+			return "", errNotConfigured
+		}
+		item, err := c.issue(ctx, in.IssueID)
+		a.record(gen, err)
 		if err != nil {
 			return "", err
 		}
-		comments, err := a.client.comments(ctx, in.IssueID)
+		comments, err := c.comments(ctx, in.IssueID)
 		if err != nil {
 			return "", err
 		}
 		return clipText(formatIssue(item, comments, true), 90000), nil
 	case "youtrack_projects":
-		items, err := a.client.projects(ctx, in.Skip)
-		a.record(err)
+		var in listToolArgs
+		if err := decode(raw, &in); err != nil {
+			return "", err
+		}
+		if c == nil {
+			return "", errNotConfigured
+		}
+		items, err := c.projects(ctx, in.Skip)
+		a.record(gen, err)
 		if err != nil {
 			return "", err
 		}
@@ -102,8 +133,10 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 			fmt.Fprintf(&b, "Next skip: %d\n", in.Skip+len(items))
 		}
 		return clipText(b.String(), 90000), nil
+	default:
+		// Unknown tool names are reported before any argument decoding.
+		return "", fmt.Errorf("no tool %s", name)
 	}
-	return "", fmt.Errorf("no tool %s", name)
 }
 
 // resolvedText is the time an issue was resolved as YouTrack answers it, in milliseconds, or "none" for null.

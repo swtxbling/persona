@@ -1002,20 +1002,32 @@ var logSecretGuardStdLogMethods = map[string]bool{
 func (a *logSecretGuardAnalyzer) loggerReceiverKind(e ast.Expr, shadow map[string]bool) string {
 	switch x := e.(type) {
 	case *ast.Ident:
-		if a.loggerVars[x.Name] {
+		slogVar := a.loggerVars[x.Name]
+		stdVar := a.stdLogVars[x.Name]
+		if slogVar && stdVar {
+			return "named"
+		}
+		if slogVar {
 			return "slog"
 		}
-		if a.stdLogVars[x.Name] {
+		if stdVar {
 			return "stdlog"
 		}
 		if !shadow[x.Name] && logSecretGuardLoggerName(x.Name) {
 			return "named"
 		}
 	case *ast.SelectorExpr:
-		if a.stdLogFields[x.Sel.Name] {
+		stdField := a.stdLogFields[x.Sel.Name]
+		slogField := a.slogFields[x.Sel.Name]
+		// The same field name can be declared with different logger types in
+		// different structs; check both method sets via the "named" path.
+		if stdField && slogField {
+			return "named"
+		}
+		if stdField {
 			return "stdlog"
 		}
-		if a.slogFields[x.Sel.Name] {
+		if slogField {
 			return "slog"
 		}
 		if logSecretGuardLoggerName(x.Sel.Name) {
@@ -1467,7 +1479,18 @@ func (a *logSecretGuardAnalyzer) slogValueProvablySafe(e ast.Expr, tainted, shad
 	case *ast.BasicLit:
 		return true
 	case *ast.Ident:
-		return x.Name == "true" || x.Name == "false"
+		if x.Name == "true" || x.Name == "false" {
+			return true
+		}
+		if tainted[x.Name] {
+			return false
+		}
+		return logSecretGuardIsEstablishedNonCredential(x.Name)
+	case *ast.SelectorExpr:
+		if root := logSecretGuardRootIdent(x.X); root != nil && tainted[root.Name] {
+			return false
+		}
+		return logSecretGuardIsEstablishedNonCredential(x.Sel.Name)
 	case *ast.BinaryExpr:
 		switch x.Op {
 		case token.EQL, token.NEQ, token.LSS, token.GTR, token.LEQ, token.GEQ,
@@ -1571,8 +1594,19 @@ func (a *logSecretGuardAnalyzer) exprPropagatesTaint(e ast.Expr, tainted, shadow
 		}
 		return false
 	case *ast.IndexExpr:
+		if a.exprPropagatesTaint(x.X, tainted, shadow) ||
+			a.exprPropagatesTaint(x.Index, tainted, shadow) {
+			return true
+		}
 		if root := logSecretGuardRootIdent(x.X); root != nil && tainted[root.Name] {
 			return true
+		}
+		// Direct sensitive map/header index (r.Header["Authorization"]) is a
+		// high-certainty source even when the map root is not tracked.
+		if lit, ok := x.Index.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+			if logSecretGuardIsSensitiveHeaderName(logSecretGuardUnquote(lit.Value)) {
+				return true
+			}
 		}
 		return false
 	case *ast.BinaryExpr:
@@ -1655,6 +1689,10 @@ func (a *logSecretGuardAnalyzer) exprCarriesSecret(e ast.Expr, tainted, shadow m
 		}
 		return false
 	case *ast.IndexExpr:
+		if a.exprCarriesSecret(x.X, tainted, shadow) ||
+			a.exprCarriesSecret(x.Index, tainted, shadow) {
+			return true
+		}
 		if root := logSecretGuardRootIdent(x.X); root != nil && tainted[root.Name] {
 			return true
 		}
@@ -2048,6 +2086,33 @@ func logSecretGuardIsBooleanPrefix(words []string) bool {
 	return false
 }
 
+// logSecretGuardIsEstablishedNonCredential reports names that are known
+// metadata/count/boolean identifiers (tokenCount, hasToken, isSecret, ...),
+// used to relax the sensitive-slog-key context for non-credential values.
+func logSecretGuardIsEstablishedNonCredential(name string) bool {
+	norm := logSecretGuardNormalizeName(name)
+	if logSecretGuardIsNonCredentialName(norm) {
+		return true
+	}
+	words := logSecretGuardCredentialWords(name)
+	if logSecretGuardIsBooleanPrefix(words) {
+		return true
+	}
+	// LLM token accounting names (tokenLimit, cachedTokens, ...) are counts,
+	// not credential values.
+	hasTokenWord := false
+	hasCountWord := false
+	for _, w := range words {
+		if w == "token" || w == "tokens" {
+			hasTokenWord = true
+		}
+		if logSecretGuardIsCountWord(w) {
+			hasCountWord = true
+		}
+	}
+	return hasTokenWord && hasCountWord
+}
+
 func logSecretGuardIsCredentialName(name string) bool {
 	if logSecretGuardIsEnvNameConstant(name) {
 		return false
@@ -2178,7 +2243,7 @@ func logSecretGuardIsNonCredentialName(norm string) bool {
 	for _, marker := range []string{
 		"tokencount", "tokenscount", "maxtokens", "inputtokens",
 		"outputtokens", "prompttokens", "completiontokens", "tokentotal",
-		"tokensusage", "tokenusage", "tokensused", "tokensusage",
+		"tokensusage", "tokenusage", "tokensused",
 		"pagetoken", "nextpagetoken", "prevpagetoken", "continuationtoken",
 	} {
 		if norm == marker {

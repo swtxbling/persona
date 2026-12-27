@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 type entryArgs struct {
@@ -34,6 +35,9 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 }
 
 func (a *app) doAction(ctx context.Context, requestID, name string, raw json.RawMessage) (map[string]any, error) {
+	if err := validRequestID(requestID); err != nil {
+		return nil, err
+	}
 	if name != "miniflux_mark_read" && name != "miniflux_toggle_bookmark" {
 		return nil, fmt.Errorf("unknown action %q", name)
 	}
@@ -48,25 +52,36 @@ func (a *app) doAction(ctx context.Context, requestID, name string, raw json.Raw
 	var fn func() (string, error)
 	if name == "miniflux_mark_read" {
 		fn = func() (string, error) {
-			if err := cli.markRead(ctx, in.EntryID); err != nil {
+			// The write runs detached from the caller's cancellation so a
+			// canceled leader only stops waiting; it must not abort the shared
+			// write for coalesced waiters. The timer is created here, inside the
+			// running write, so non-leader paths never allocate one.
+			writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancelWrite()
+			if err := cli.markRead(writeCtx, in.EntryID); err != nil {
 				return "", err
 			}
 			return fmt.Sprintf("Marked entry #%d read", in.EntryID), nil
 		}
 	} else {
 		fn = func() (string, error) {
-			if err := cli.toggleBookmark(ctx, in.EntryID); err != nil {
+			writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancelWrite()
+			if err := cli.toggleBookmark(writeCtx, in.EntryID); err != nil {
 				return "", err
 			}
 			return fmt.Sprintf("Toggled bookmark for entry #%d", in.EntryID), nil
 		}
 	}
-	keyData, _ := json.Marshal(in)
-	text, err := receipts.commit(requestID, name+":"+string(keyData), fn)
+	keyData, err := json.Marshal(in)
 	if err != nil {
 		return nil, err
 	}
-	a.record(nil)
+	text, err := receipts.commitCtx(ctx, requestID, name+":"+string(keyData), fn)
+	if err != nil {
+		return nil, err
+	}
+	a.recordFor(cli, nil)
 	if hub != nil {
 		_ = hub.Invalidate(pageUI)
 	}

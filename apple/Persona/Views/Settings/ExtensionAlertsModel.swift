@@ -38,6 +38,12 @@ import PersonaWire
     private(set) var error: String?
 
     @ObservationIgnored private let deps: Deps
+    /// Monotonic generation: any load or switch write invalidates earlier loads so a late response never overwrites newer state.
+    @ObservationIgnored private var generation = 0
+    /// Monotonic load counter so `loading` clears when the latest load finishes (never stuck when a write supersedes a load).
+    @ObservationIgnored private var activeLoad = 0
+    /// Generation of the most recent load whose answer replaced `categories`.
+    @ObservationIgnored private var appliedLoadGeneration = 0
 
     init(deps: Deps = .live) {
         self.deps = deps
@@ -84,19 +90,31 @@ import PersonaWire
     /// leaves the list empty so the section hides rather than showing an error row (the gate means a current hub).
     func load() async {
         guard featureAvailable else {
+            generation += 1
+            activeLoad += 1
+            loading = false
             categories = []
             return
         }
         guard let api = deps.api() else { return }
+        generation += 1
+        let gen = generation
+        activeLoad += 1
+        let loadID = activeLoad
         loading = true
-        defer { loading = false }
+        defer {
+            if loadID == activeLoad { loading = false }
+        }
         do {
             let answer = try await api.extensionAlertCategories()
+            guard gen == generation else { return }
             categories = answer?.categories ?? []
+            appliedLoadGeneration = gen
             error = nil
         } catch {
+            guard gen == generation else { return }
             if !error.isCancellation {
-                self.error = error.shown ?? error.localizedDescription
+                self.error = error.settingsFailureText
             }
         }
     }
@@ -112,6 +130,8 @@ import PersonaWire
         let before = categories[index].enabled
         categories[index].enabled = on
         error = nil
+        generation += 1
+        let writeGen = generation
         let key = Self.key(category)
         changing.insert(key)
         defer { changing.remove(key) }
@@ -120,11 +140,19 @@ import PersonaWire
                                                        point: Self.point,
                                                        id: category.id.rawValue,
                                                        enabled: on)
+            if let idx = categories.firstIndex(where: { Self.same($0, category) }),
+               categories[idx].enabled != on {
+                categories[idx].enabled = on
+            }
+            generation += 1
         } catch {
-            if let rollback = categories.firstIndex(where: { Self.same($0, category) }) {
+            if appliedLoadGeneration < writeGen,
+               let rollback = categories.firstIndex(where: { Self.same($0, category) }) {
                 categories[rollback].enabled = before
             }
-            self.error = String(localized: "Couldn't change this alert: \(error.shown ?? error.localizedDescription)")
+            if appliedLoadGeneration < writeGen, !error.isCancellation {
+                self.error = String(localized: "Couldn't change this alert: \(error.settingsFailureText)")
+            }
         }
     }
 

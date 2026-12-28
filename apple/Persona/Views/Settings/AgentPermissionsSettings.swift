@@ -177,8 +177,11 @@ import SwiftUI
             await load(fresh: true)
             return true
         } catch {
-            self.error = error.shown ?? error.localizedDescription
-            deps.toast(Toast(String(localized: "Couldn't save: \(error.shown ?? error.localizedDescription) [Agent Follow-Up]"), style: .error))
+            if !error.isCancellation {
+                let message = error.settingsFailureText
+                self.error = message
+                deps.toast(Toast(String(localized: "Couldn't save: \(message) [Agent Follow-Up]"), style: .error))
+            }
             return false
         }
     }
@@ -204,7 +207,9 @@ import SwiftUI
             deps.savedAssistant(answer)
         } catch {
             assistant = before
-            deps.toast(Toast(String(localized: "Couldn't save: \(error.shown ?? error.localizedDescription) [Agent Follow-Up]"), style: .error))
+            if !error.isCancellation {
+                deps.toast(Toast(String(localized: "Couldn't save: \(error.settingsFailureText) [Agent Follow-Up]"), style: .error))
+            }
         }
     }
 
@@ -321,7 +326,7 @@ import SwiftUI
             rebuildWorkerRoles()
         } catch {
             guard read == reads, !error.isCancellation else { return }
-            self.error = error.shown ?? String(localized: "Can't reach the hub")
+            self.error = error.settingsFailureText
         }
     }
 
@@ -345,7 +350,9 @@ import SwiftUI
             deps.toast(Toast(String(localized: "Permissions changed on another device. Reloaded latest settings. [Agent Permissions]"), style: .info))
             return false
         } catch {
-            deps.toast(Toast(String(localized: "Couldn't save: \(error.shown ?? error.localizedDescription) [Agent Follow-Up]"), style: .error))
+            if !error.isCancellation {
+                deps.toast(Toast(String(localized: "Couldn't save: \(error.settingsFailureText) [Agent Follow-Up]"), style: .error))
+            }
             return false
         }
     }
@@ -380,7 +387,9 @@ import SwiftUI
             deps.savedAssistant(answer)
         } catch {
             assistant = before
-            deps.toast(Toast(String(localized: "Couldn't save: \(error.shown ?? error.localizedDescription) [Agent Follow-Up]"), style: .error))
+            if !error.isCancellation {
+                deps.toast(Toast(String(localized: "Couldn't save: \(error.settingsFailureText) [Agent Follow-Up]"), style: .error))
+            }
         }
     }
 
@@ -413,7 +422,9 @@ import SwiftUI
             deps.toast(Toast(String(localized: "Roles changed on another device. Reloaded latest settings. [Agent Permissions]"), style: .info))
             return false
         } catch {
-            deps.toast(Toast(String(localized: "Couldn't save: \(error.shown ?? error.localizedDescription) [Agent Follow-Up]"), style: .error))
+            if !error.isCancellation {
+                deps.toast(Toast(String(localized: "Couldn't save: \(error.settingsFailureText) [Agent Follow-Up]"), style: .error))
+            }
             return false
         }
     }
@@ -437,7 +448,9 @@ import SwiftUI
             deps.savedAssistant(answer)
             deps.toast(Toast(String(localized: "Persona default permission saved. [Agent Permissions]"), style: .success))
         } catch {
-            deps.toast(Toast(String(localized: "Couldn't save: \(error.shown ?? error.localizedDescription) [Agent Follow-Up]"), style: .error))
+            if !error.isCancellation {
+                deps.toast(Toast(String(localized: "Couldn't save: \(error.settingsFailureText) [Agent Follow-Up]"), style: .error))
+            }
         }
     }
 
@@ -459,7 +472,9 @@ import SwiftUI
             deps.toast(Toast(String(localized: "Permissions changed on another device. Reloaded latest settings. [Agent Permissions]"), style: .info))
             return false
         } catch {
-            deps.toast(Toast(String(localized: "Couldn't save: \(error.shown ?? error.localizedDescription) [Agent Follow-Up]"), style: .error))
+            if !error.isCancellation {
+                deps.toast(Toast(String(localized: "Couldn't save: \(error.settingsFailureText) [Agent Follow-Up]"), style: .error))
+            }
             return false
         }
     }

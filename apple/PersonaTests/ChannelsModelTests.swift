@@ -78,6 +78,90 @@ struct ChannelsModelTests {
         #expect(page.channels == nil && page.error != nil)
     }
 
+    @Test func channelsListLoadStaysQuietOnCancellationAndMapsTransportErrors() async throws {
+        let plainFallback = String(localized: "Can't reach the hub")
+        for cancellation in [CancellationError() as Error, URLError(.cancelled)] {
+            let hub = FakeHub()
+            hub.on("GET", "/api/v1/channels") { _ in throw cancellation }
+            let page = ChannelsModel(deps: .init(api: { hub.client }))
+            await page.load()
+            #expect(page.error == nil, "cancelled list load stays quiet: \(cancellation)")
+            #expect(!page.loading)
+        }
+
+        for transport in [URLError(.badServerResponse) as Error, URLError(.notConnectedToInternet)] {
+            let hub = FakeHub()
+            hub.on("GET", "/api/v1/channels") { _ in throw transport }
+            let page = ChannelsModel(deps: .init(api: { hub.client }))
+            await page.load()
+            let text = try #require(page.error)
+            #expect(text == plainFallback, "\(transport)")
+            #expect(!text.contains("NSURLErrorDomain") && !text.contains("error -"))
+            #expect(!page.loading)
+        }
+
+        let hub500 = FakeHub()
+        hub500.on("GET", "/api/v1/channels") { _ in throw APIError(status: 500, message: "channels offline") }
+        let page500 = ChannelsModel(deps: .init(api: { hub500.client }))
+        await page500.load()
+        #expect(page500.error == "channels offline")
+    }
+
+    @Test func channelActionsAndTestStayQuietOnCancellationAndMapTransportErrors() async throws {
+        let plainFallback = String(localized: "Can't reach the hub")
+        for cancellation in [CancellationError() as Error, URLError(.cancelled)] {
+            let loadHub = FakeHub()
+            loadHub.on("GET", "/api/v1/channels/wechat") { _ in throw cancellation }
+            let loadPage = ChannelModel(id: "wechat", deps: .init(api: { loadHub.client }))
+            await loadPage.load()
+            #expect(loadPage.error == nil, "cancelled channel load stays quiet: \(cancellation)")
+            #expect(!loadPage.loading)
+
+            let actionHub = FakeHub()
+            actionHub.on("GET", "/api/v1/channels/wechat", json: Self.wechat)
+            actionHub.on("PUT", "/api/v1/channels/wechat") { _ in throw cancellation }
+            actionHub.on("POST", "/api/v1/channels/wechat/test") { _ in throw cancellation }
+            let actionPage = ChannelModel(id: "wechat", deps: .init(api: { actionHub.client }))
+            await actionPage.load()
+
+            await actionPage.setEnabled(false)
+            #expect(actionPage.error == nil, "cancelled channel update stays quiet: \(cancellation)")
+            #expect(!actionPage.busy)
+
+            await actionPage.test()
+            #expect(actionPage.testResult == nil, "cancelled test send stays quiet: \(cancellation)")
+            #expect(!actionPage.busy)
+        }
+
+        let failHub = FakeHub()
+        failHub.on("GET", "/api/v1/channels/wechat", json: Self.wechat)
+        failHub.on("PUT", "/api/v1/channels/wechat") { _ in throw URLError(.badServerResponse) }
+        failHub.on("POST", "/api/v1/channels/wechat/test") { _ in throw URLError(.badServerResponse) }
+        let failPage = ChannelModel(id: "wechat", deps: .init(api: { failHub.client }))
+        await failPage.load()
+
+        await failPage.setEnabled(false)
+        let actionError = try #require(failPage.error)
+        #expect(actionError == plainFallback)
+        #expect(!actionError.contains("NSURLErrorDomain") && !actionError.contains("error -"))
+        #expect(!failPage.busy)
+
+        await failPage.test()
+        let testError = try #require(failPage.testResult)
+        #expect(testError.contains(plainFallback))
+        #expect(!testError.contains("NSURLErrorDomain") && !testError.contains("error -"))
+        #expect(!failPage.busy)
+
+        let apiHub = FakeHub()
+        apiHub.on("GET", "/api/v1/channels/wechat", json: Self.wechat)
+        apiHub.on("POST", "/api/v1/channels/wechat/test") { _ in throw APIError(status: 502, message: "bot rejected") }
+        let apiPage = ChannelModel(id: "wechat", deps: .init(api: { apiHub.client }))
+        await apiPage.load()
+        await apiPage.test()
+        #expect(apiPage.testResult?.contains("bot rejected") == true)
+        #expect(!apiPage.busy)
+    }
+
     @Test func changesSendOnlyWhatChanged() async throws {
         let hub = FakeHub()
         hub.on("GET", "/api/v1/channels/wechat", json: Self.wechat)

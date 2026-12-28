@@ -309,6 +309,204 @@ import PersonaWire
         #expect(!AgentPermissionCopy.isStricter("bypassPermissions", than: "auto"))
     }
 
+    @Test func agentPermissionsLoadStaysQuietOnCancellationAndMapsTransportErrors() async throws {
+        let plainFallback = String(localized: "Can't reach the hub")
+        for cancellation in [CancellationError() as Error, URLError(.cancelled)] {
+            let hub = FakeHub()
+            hub.on("GET", "/api/v1/assistant") { _ in throw cancellation }
+            hub.on("GET", "/api/v1/model-config") { _ in throw cancellation }
+            let model = AgentPermissionsModel(deps: .init(
+                api: { hub.client },
+                hubFeatures: { [] },
+                heldAssistant: { nil },
+                savedAssistant: { _ in },
+                toast: { _ in }
+            ))
+            await model.load()
+            #expect(model.error == nil, "cancelled load stays quiet: \(cancellation)")
+            #expect(!model.loading)
+        }
+
+        let transportHub = FakeHub()
+        transportHub.on("GET", "/api/v1/assistant") { _ in throw URLError(.badServerResponse) }
+        transportHub.on("GET", "/api/v1/model-config") { _ in throw URLError(.badServerResponse) }
+        let transportModel = AgentPermissionsModel(deps: .init(
+            api: { transportHub.client },
+            hubFeatures: { [] },
+            heldAssistant: { nil },
+            savedAssistant: { _ in },
+            toast: { _ in }
+        ))
+        await transportModel.load()
+        let loadError = try #require(transportModel.error)
+        #expect(loadError == plainFallback)
+        #expect(!loadError.contains("NSURLErrorDomain") && !loadError.contains("error -"))
+        #expect(!transportModel.loading)
+
+        let apiHub = FakeHub()
+        apiHub.on("GET", "/api/v1/assistant") { _ in throw APIError(status: 500, message: "policy store down") }
+        apiHub.on("GET", "/api/v1/model-config") { _ in throw APIError(status: 500, message: "policy store down") }
+        let apiModel = AgentPermissionsModel(deps: .init(
+            api: { apiHub.client },
+            hubFeatures: { [] },
+            heldAssistant: { nil },
+            savedAssistant: { _ in },
+            toast: { _ in }
+        ))
+        await apiModel.load()
+        #expect(apiModel.error == "policy store down")
+    }
+
+    @Test func unifiedTierAndPlainExplainSavesStayQuietOnCancellationAndMapTransportErrors() async throws {
+        let plainFallback = String(localized: "Can't reach the hub")
+        let assistantJSON = #"""
+        {"machine_id":"m1","launcher":"claude","cwd":"/a","conversations":[],"manager":"assistant",
+         "permission_tier":"default","permission_tier_explicit":true,
+         "permission_tiers":["default","acceptEdits","auto","bypassPermissions"],
+         "default_permission_mode":"default","agent_card_supervision":"main_only","approval_plain_explain":false}
+        """#
+        let configJSON = #"{"purposes":[],"providers":[],"permission_tier":"default","default_permission_mode":"default"}"#
+
+        for cancellation in [CancellationError() as Error, URLError(.cancelled)] {
+            let hub = FakeHub()
+            hub.on("GET", "/api/v1/assistant", json: assistantJSON)
+            hub.on("GET", "/api/v1/model-config", json: configJSON)
+            hub.on("PUT", "/api/v1/assistant") { _ in throw cancellation }
+            var toasts: [Toast] = []
+            let model = AgentPermissionsModel(deps: .init(
+                api: { hub.client },
+                hubFeatures: { [] },
+                heldAssistant: { nil },
+                savedAssistant: { _ in },
+                toast: { toasts.append($0) }
+            ))
+            await model.load()
+
+            let saved = await model.saveUnifiedTier(.auto, confirmFullAccess: false)
+            #expect(!saved)
+            #expect(model.error == nil, "cancelled unified tier save stays quiet: \(cancellation)")
+            #expect(toasts.isEmpty, "cancelled unified tier save emits no toast: \(cancellation)")
+            #expect(!model.savingTier)
+
+            await model.saveApprovalPlainExplain(true)
+            #expect(model.approvalPlainExplain == false, "cancelled plain-explain toggle still rolls back")
+            #expect(toasts.isEmpty, "cancelled plain-explain save emits no toast: \(cancellation)")
+            #expect(!model.savingPlainExplain)
+        }
+
+        let failHub = FakeHub()
+        failHub.on("GET", "/api/v1/assistant", json: assistantJSON)
+        failHub.on("GET", "/api/v1/model-config", json: configJSON)
+        failHub.on("PUT", "/api/v1/assistant") { _ in throw URLError(.badServerResponse) }
+        var toasts: [Toast] = []
+        let failModel = AgentPermissionsModel(deps: .init(
+            api: { failHub.client },
+            hubFeatures: { [] },
+            heldAssistant: { nil },
+            savedAssistant: { _ in },
+            toast: { toasts.append($0) }
+        ))
+        await failModel.load()
+
+        let saved = await failModel.saveUnifiedTier(.auto, confirmFullAccess: false)
+        #expect(!saved)
+        let tierError = try #require(failModel.error)
+        #expect(tierError == plainFallback)
+        #expect(!tierError.contains("NSURLErrorDomain") && !tierError.contains("error -"))
+        let tierToast = try #require(toasts.last)
+        #expect(tierToast.style == .error)
+        #expect(tierToast.message.contains(plainFallback))
+        #expect(!tierToast.message.contains("NSURLErrorDomain") && !tierToast.message.contains("error -"))
+        #expect(!failModel.savingTier)
+
+        toasts.removeAll()
+        await failModel.saveApprovalPlainExplain(true)
+        #expect(failModel.approvalPlainExplain == false)
+        let explainToast = try #require(toasts.last)
+        #expect(explainToast.style == .error)
+        #expect(explainToast.message.contains(plainFallback))
+        #expect(!explainToast.message.contains("NSURLErrorDomain") && !explainToast.message.contains("error -"))
+        #expect(!failModel.savingPlainExplain)
+    }
+
+    @Test func legacyPermissionSavesStayQuietOnCancellationAndMapTransportErrors() async throws {
+        let plainFallback = String(localized: "Can't reach the hub")
+        let assistantJSON = #"""
+        {"machine_id":"m1","launcher":"claude","cwd":"/a","conversations":[],"manager":"assistant",
+         "default_permission_mode":"","agent_card_supervision":"main_only","collaboration_roles":true}
+        """#
+        let configJSON = #"""
+        {"purposes":[
+           {"id":"agent.new","name":"Agents","group":"agents","kind":"launcher","override":{"permission_mode":"auto"},"effective":{"provider":"launcher.claude","permission_mode":"auto"},
+            "effective_permission":{"mode":"auto","source_kind":"explicit","source_label":"Agent default permission"},"revision":1,"fields":["provider","model","permission_mode"]},
+           {"id":"assistant","name":"Main Chat","group":"chat","kind":"launcher","override":{},"effective":{"provider":"launcher.claude","permission_mode":"default"},
+            "effective_permission":{"mode":"default","source_kind":"global_default","source_label":"Persona default permission"},"revision":1,"fields":["provider","model","permission_mode"]}
+         ],
+         "providers":[{"id":"launcher.claude","name":"Claude","kind":"launcher","agent":"claude"}],
+         "default_permission_mode":""}
+        """#
+        let rolesJSON = #"""
+        {"revision":3,"effective_default_role":"worker","roles":{
+           "worker":{"display_name":"Builder","description":"","prompt":"","launcher":"claude","permission_mode":"default","built_in":true,"role_kind":"worker","inherited":false,"readonly":false}
+         }}
+        """#
+
+        func makeLoadedModel(writeError: Error) async throws -> (AgentPermissionsModel, () -> [Toast]) {
+            let hub = FakeHub()
+            hub.on("GET", "/api/v1/assistant", json: assistantJSON)
+            hub.on("GET", "/api/v1/model-config", json: configJSON)
+            hub.on("GET", "/api/v1/model-roles", json: rolesJSON)
+            hub.on("PATCH", "/api/v1/model-config/purposes/agent.new") { _ in throw writeError }
+            hub.on("PATCH", "/api/v1/model-config/purposes/assistant") { _ in throw writeError }
+            hub.on("PUT", "/api/v1/assistant") { _ in throw writeError }
+            hub.on("PUT", "/api/v1/model-roles/worker") { _ in throw writeError }
+            var toasts: [Toast] = []
+            let model = AgentPermissionsModel(deps: .init(
+                api: { hub.client },
+                hubFeatures: { [AgentPermissionsModel.modelRolesFeature] },
+                heldAssistant: { nil },
+                savedAssistant: { _ in },
+                toast: { toasts.append($0) }
+            ))
+            await model.load()
+            return (model, { toasts })
+        }
+
+        for cancellation in [CancellationError() as Error, URLError(.cancelled)] {
+            let (model, getToasts) = try await makeLoadedModel(writeError: cancellation)
+            let mainPurpose = try #require(model.personaPurposes.first { $0.id == "assistant" })
+
+            #expect(!(await model.saveCodingDefault("default")))
+            await model.saveApprovalRouting("supervised")
+            #expect(model.approvalRoutingScope == "main_only", "cancelled routing save rolls back")
+            #expect(!(await model.saveRolePermission(id: "worker", mode: "auto")))
+            await model.savePersonaDefault("default")
+            #expect(!(await model.savePurposePermission(mainPurpose, mode: "auto")))
+
+            #expect(getToasts().isEmpty, "cancelled saves stay silent: \(cancellation)")
+            #expect(!model.savingCoding && !model.savingRouting && !model.savingRole && !model.savingPersonaDefault && !model.savingPurpose)
+        }
+
+        let (failModel, getToasts) = try await makeLoadedModel(writeError: URLError(.badServerResponse))
+        let mainPurpose = try #require(failModel.personaPurposes.first { $0.id == "assistant" })
+
+        #expect(!(await failModel.saveCodingDefault("default")))
+        await failModel.saveApprovalRouting("supervised")
+        #expect(failModel.approvalRoutingScope == "main_only", "failed routing save rolls back")
+        #expect(!(await failModel.saveRolePermission(id: "worker", mode: "auto")))
+        await failModel.savePersonaDefault("default")
+        #expect(!(await failModel.savePurposePermission(mainPurpose, mode: "auto")))
+
+        let toasts = getToasts()
+        #expect(toasts.count == 5)
+        for toast in toasts {
+            #expect(toast.style == .error)
+            #expect(toast.message.contains(plainFallback))
+            #expect(!toast.message.contains("NSURLErrorDomain") && !toast.message.contains("error -"))
+        }
+        #expect(!failModel.savingCoding && !failModel.savingRouting && !failModel.savingRole && !failModel.savingPersonaDefault && !failModel.savingPurpose)
+    }
+
     @Test func renderPermissionUXScreenshotsWhenRequested() async throws {
         guard let dir = ProcessInfo.processInfo.environment["PERSONA_SHOTS"] else { return }
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)

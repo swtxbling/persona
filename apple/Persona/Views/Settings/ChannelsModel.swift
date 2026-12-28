@@ -236,8 +236,8 @@ enum ChannelText {
             sections = ChannelText.sections(l)
             error = nil
         } catch {
-            guard revision == read, !Task.isCancelled, api.sameSettingsScope(as: deps.api()) else { return }
-            self.error = error.localizedDescription
+            guard revision == read, !Task.isCancelled, !error.isCancellation, api.sameSettingsScope(as: deps.api()) else { return }
+            self.error = error.settingsFailureText
         }
     }
 }
@@ -309,8 +309,9 @@ enum ChannelText {
             let place = channel?.name ?? String(localized: "the other end", comment: "The channel, when its name is unknown")
             testResult = String(localized: "Sent. Check \(place) to see if it arrived.")
         } catch {
-            let why = error.shown ?? error.localizedDescription
-            testResult = String(localized: "Couldn't send: \(why)")
+            if !error.isCancellation {
+                testResult = String(localized: "Couldn't send: \(error.settingsFailureText)")
+            }
         }
     }
 
@@ -327,7 +328,9 @@ enum ChannelText {
             error = nil
             return true
         } catch {
-            self.error = error.shown ?? error.localizedDescription
+            if !error.isCancellation {
+                self.error = error.settingsFailureText
+            }
             return false
         }
     }

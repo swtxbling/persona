@@ -3,6 +3,32 @@ import Testing
 @testable import Persona
 import PersonaWire
 
+/// Holds an async route in flight until the test releases it, to order a stale load behind a toggle or newer load.
+@MainActor
+private final class AlertsGate {
+    private var entered = false
+    private var enter: CheckedContinuation<Void, Never>?
+    private var releases: [CheckedContinuation<Void, Never>] = []
+
+    func hold() async {
+        entered = true
+        enter?.resume()
+        enter = nil
+        await withCheckedContinuation { releases.append($0) }
+    }
+
+    func waitForEntered() async {
+        if entered { return }
+        await withCheckedContinuation { enter = $0 }
+    }
+
+    func open() {
+        let all = releases
+        releases.removeAll()
+        all.forEach { $0.resume() }
+    }
+}
+
 /// Settings › Notifications › Extension alerts (#13402): the model is hidden without the hub feature, loads the
 /// generated category list, toggles the existing notification-categories contribution PUT optimistically and puts the
 /// switch back with a message when the hub refuses. Tests run in zh-Hans like the rest of PersonaTests.
@@ -173,5 +199,196 @@ struct ExtensionAlertsModelTests {
         #expect(updated.rowKey == keyBefore,
                 "the ForEach identity must not change when the mutable enabled flag flips (performance P6)")
         #expect(model.isOn(updated) == false)
+    }
+
+    @Test func aLateLoadDoesNotOverwriteACompletedSetAndClearsLoading() async throws {
+        let hub = FakeHub()
+        let gate = AlertsGate()
+        var gets = 0
+        hub.onAsync("GET", Self.categoriesPath) { _ in
+            gets += 1
+            let json = Data(Self.categoriesJSON.utf8)
+            if gets == 1 { return json }
+            await gate.hold()
+            return json
+        }
+        hub.on("PUT", Self.putPath) { _ in Data(Self.detailJSON.utf8) }
+        let api = client(hub)
+        let model = makeModel(api: api)
+
+        await model.load()
+        let hydration = try #require(model.categories.first { $0.id.rawValue == "hydration" })
+        #expect(model.isOn(hydration) == true)
+
+        let lateLoad = Task { await model.load() }
+        await gate.waitForEntered()
+        #expect(model.loading)
+
+        await model.set(hydration, on: false)
+        #expect(model.isOn(hydration) == false, "the switch stays off after the confirmed write")
+
+        gate.open()
+        await lateLoad.value
+
+        #expect(model.isOn(hydration) == false, "a stale load returning after set() must not clobber the new switch value")
+        #expect(!model.loading, "loading must clear even when a write superseded the in-flight load")
+        #expect(model.error == nil)
+        #expect(model.changing.isEmpty)
+    }
+
+    @Test func aLateLoadErrorDoesNotOverwriteACompletedSet() async throws {
+        let hub = FakeHub()
+        let gate = AlertsGate()
+        var gets = 0
+        hub.onAsync("GET", Self.categoriesPath) { _ in
+            gets += 1
+            if gets == 1 { return Data(Self.categoriesJSON.utf8) }
+            await gate.hold()
+            throw URLError(.badServerResponse)
+        }
+        hub.on("PUT", Self.putPath) { _ in Data(Self.detailJSON.utf8) }
+        let api = client(hub)
+        let model = makeModel(api: api)
+
+        await model.load()
+        let hydration = try #require(model.categories.first { $0.id.rawValue == "hydration" })
+
+        let lateLoad = Task { await model.load() }
+        await gate.waitForEntered()
+        await model.set(hydration, on: false)
+        gate.open()
+        await lateLoad.value
+
+        #expect(model.isOn(hydration) == false)
+        #expect(model.error == nil, "a stale load failure must not surface after a newer write succeeded")
+        #expect(!model.loading)
+    }
+
+    @Test func anOlderLoadDoesNotOverwriteANewerLoad() async throws {
+        let newerJSON = #"""
+        {"categories":[
+          {"extension":"health-reminders","extension_name":"Health reminders","id":"hydration","title":"Water reminders","priority":"P1","enabled":false,"can_disable":true}
+        ]}
+        """#
+        let hub = FakeHub()
+        let gate = AlertsGate()
+        var gets = 0
+        hub.onAsync("GET", Self.categoriesPath) { _ in
+            gets += 1
+            if gets == 1 {
+                await gate.hold()
+                return Data(Self.categoriesJSON.utf8)
+            }
+            return Data(newerJSON.utf8)
+        }
+        let api = client(hub)
+        let model = makeModel(api: api)
+
+        let older = Task { await model.load() }
+        await gate.waitForEntered()
+        await model.load()
+        let hydration = try #require(model.categories.first { $0.id.rawValue == "hydration" })
+        #expect(model.isOn(hydration) == false)
+        #expect(!model.loading)
+
+        gate.open()
+        await older.value
+
+        #expect(model.isOn(hydration) == false, "an older load must not overwrite a newer load")
+        #expect(!model.loading)
+        #expect(model.error == nil)
+    }
+
+    @Test func cancellationDuringLoadOrSetStaysQuietAndClearsInFlightState() async throws {
+        for cancellation in [CancellationError() as Error, URLError(.cancelled)] {
+            let loadHub = FakeHub()
+            loadHub.on("GET", Self.categoriesPath) { _ in throw cancellation }
+            let loadModel = makeModel(api: client(loadHub))
+            await loadModel.load()
+            #expect(loadModel.error == nil, "cancelled load stays quiet: \(cancellation)")
+            #expect(!loadModel.loading)
+
+            let setHub = FakeHub()
+            setHub.on("GET", Self.categoriesPath, json: Self.categoriesJSON)
+            setHub.on("PUT", Self.putPath) { _ in throw cancellation }
+            let setModel = makeModel(api: client(setHub))
+            await setModel.load()
+            let hydration = try #require(setModel.categories.first { $0.id.rawValue == "hydration" })
+
+            await setModel.set(hydration, on: false)
+            #expect(setModel.isOn(hydration) == true, "cancelled write rolls back optimistic value: \(cancellation)")
+            #expect(setModel.error == nil, "cancelled write stays quiet: \(cancellation)")
+            #expect(setModel.changing.isEmpty)
+        }
+    }
+
+    @Test func transportAndServerErrorsMapToSettingsFailureText() async throws {
+        let plainFallback = String(localized: "Can't reach the hub")
+        for failure in [URLError(.badServerResponse) as Error, URLError(.notConnectedToInternet), APIError(status: 503, message: "   ")] {
+            let loadHub = FakeHub()
+            loadHub.on("GET", Self.categoriesPath) { _ in throw failure }
+            let loadModel = makeModel(api: client(loadHub))
+            await loadModel.load()
+            let loadError = try #require(loadModel.error)
+            #expect(loadError == plainFallback, "\(failure)")
+            #expect(!loadError.contains("NSURLErrorDomain") && !loadError.contains("error -"))
+            #expect(!loadModel.loading)
+
+            let setHub = FakeHub()
+            setHub.on("GET", Self.categoriesPath, json: Self.categoriesJSON)
+            setHub.on("PUT", Self.putPath) { _ in throw failure }
+            let setModel = makeModel(api: client(setHub))
+            await setModel.load()
+            let hydration = try #require(setModel.categories.first { $0.id.rawValue == "hydration" })
+            await setModel.set(hydration, on: false)
+            #expect(setModel.isOn(hydration) == true)
+            let setError = try #require(setModel.error)
+            #expect(setError.contains(plainFallback), "\(failure)")
+            #expect(!setError.contains("NSURLErrorDomain") && !setError.contains("error -"))
+            #expect(setModel.changing.isEmpty)
+        }
+
+        let internal500 = APIError(status: 500, message: "", fields: ["code": "internal"])
+        let hub500 = FakeHub()
+        hub500.on("GET", Self.categoriesPath) { _ in throw internal500 }
+        let model500 = makeModel(api: client(hub500))
+        await model500.load()
+        #expect(model500.error == internal500.settingsFailureText)
+        #expect(model500.error?.contains("500") == true)
+    }
+
+    @Test func concurrentWritesToDifferentCategoriesRollBackOnlyTheFailedOne() async throws {
+        let twoToggleableJSON = #"""
+        {"categories":[
+          {"extension":"health-reminders","extension_name":"Health reminders","id":"hydration","title":"Water reminders","priority":"P1","enabled":true,"can_disable":true},
+          {"extension":"health-reminders","extension_name":"Health reminders","id":"sleep","title":"Sleep reminders","priority":"P1","enabled":true,"can_disable":true}
+        ]}
+        """#
+        let sleepPutPath = "/api/v1/extensions/health-reminders/-/contributions/notification_categories/sleep"
+        let hub = FakeHub()
+        let gate = AlertsGate()
+        hub.on("GET", Self.categoriesPath, json: twoToggleableJSON)
+        hub.onAsync("PUT", Self.putPath) { _ in
+            await gate.hold()
+            throw URLError(.badServerResponse)
+        }
+        hub.on("PUT", sleepPutPath) { _ in Data(Self.detailJSON.utf8) }
+        let api = client(hub)
+        let model = makeModel(api: api)
+
+        await model.load()
+        let hydration = try #require(model.categories.first { $0.id.rawValue == "hydration" })
+        let sleep = try #require(model.categories.first { $0.id.rawValue == "sleep" })
+
+        let firstWrite = Task { await model.set(hydration, on: false) }
+        await gate.waitForEntered()
+        await model.set(sleep, on: false)
+        gate.open()
+        await firstWrite.value
+
+        #expect(model.isOn(sleep) == false, "the succeeded category keeps its new value")
+        #expect(model.isOn(hydration) == true, "the failed category still rolls back despite another concurrent write")
+        #expect(model.error?.contains(String(localized: "Can't reach the hub")) == true)
+        #expect(model.changing.isEmpty)
     }
 }

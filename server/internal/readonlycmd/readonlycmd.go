@@ -105,6 +105,9 @@ func (policy scope) evaluateSegments(segments [][]string, cwd string, external E
 				if !allowed {
 					return Verdict{Code: "deny_gate_not_readonly", Subject: w[0]}
 				}
+				if policy.externalArgsTouchProtected(w[1:], cwd) {
+					return Verdict{Code: "deny_protected_path", Subject: w[0]}
+				}
 				continue
 			}
 		}

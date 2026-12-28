@@ -53,6 +53,36 @@ func assertCodexLiveWritable(t *testing.T, n *Node, wantPane string) {
 	}
 }
 
+type pauseFirstSnapshotHost struct {
+	host.Host
+	calls    atomic.Int32
+	released atomic.Bool
+	paused   chan struct{}
+	release  chan struct{}
+}
+
+func (p *pauseFirstSnapshotHost) Snapshot(ctx context.Context) (*host.Layout, error) {
+	l, err := p.Host.Snapshot(ctx)
+	if p.calls.Add(1) == 1 {
+		close(p.paused)
+		<-p.release
+	}
+	return l, err
+}
+
+func pauseFirstOrcaSnapshot(t *testing.T, n *Node) (<-chan struct{}, func()) {
+	t.Helper()
+	p := &pauseFirstSnapshotHost{Host: n.hosts.Get(host.Orca), paused: make(chan struct{}), release: make(chan struct{})}
+	n.hosts.Set(p)
+	release := func() {
+		if p.released.CompareAndSwap(false, true) {
+			close(p.release)
+		}
+	}
+	t.Cleanup(release)
+	return p.paused, release
+}
+
 // Delaying an older empty terminal-host snapshot until after a newer live snapshot commits
 // must never overwrite the live Codex binding with read-only history or a stale layout (#2133).
 func TestRefreshHostsDropsStaleOutOfOrderOrcaSnapshot(t *testing.T) {
@@ -67,43 +97,22 @@ func TestRefreshHostsDropsStaleOutOfOrderOrcaSnapshot(t *testing.T) {
 	n.mu.Unlock()
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "codex", "done")))
-
-	// Prime layout cache so the delayed snapshot performs a single terminal.list call.
 	o.SetTerminals()
-	if err := n.refreshHosts(ctx); err != nil {
-		t.Fatalf("prime refreshHosts: %v", err)
-	}
-
-	firstStarted := make(chan struct{})
-	releaseFirst := make(chan struct{})
-	var listCalls atomic.Int32
-	var termClosed atomic.Bool
-	o.Handle("terminal.list", func(map[string]any) any {
-		if listCalls.Add(1) == 1 {
-			close(firstStarted)
-			<-releaseFirst
-			return map[string]any{"terminals": []any{}}
-		}
-		if termClosed.Load() {
-			return map[string]any{"terminals": []any{}}
-		}
-		return map[string]any{"terminals": []any{codexTerm}}
-	})
+	firstPaused, releaseFirst := pauseFirstOrcaSnapshot(t, n)
 
 	errCh := make(chan error, 1)
-	go func() {
-		errCh <- n.refreshHosts(ctx)
-	}()
-	<-firstStarted
+	go func() { errCh <- n.refreshHosts(ctx) }()
+	<-firstPaused
 
 	// Newer live snapshot arrives and commits while snapshot #1 is still delayed.
+	o.SetTerminals(codexTerm)
 	if err := n.refreshHosts(ctx); err != nil {
 		t.Fatalf("newer refreshHosts: %v", err)
 	}
 	assertCodexLiveWritable(t, n, "orca:tab1:leaf1")
 
 	// Release the older delayed empty snapshot: it must be dropped as stale.
-	close(releaseFirst)
+	releaseFirst()
 	if err := <-errCh; err != nil {
 		t.Fatalf("older refreshHosts returned unexpected error: %v", err)
 	}
@@ -117,7 +126,7 @@ func TestRefreshHostsDropsStaleOutOfOrderOrcaSnapshot(t *testing.T) {
 	}
 
 	// A genuinely newer empty snapshot must still apply once the terminal actually closes.
-	termClosed.Store(true)
+	o.SetTerminals()
 	o.SetWorktrees()
 	procs.set("tab1:leaf1")
 	if err := n.refreshHosts(ctx); err != nil {
@@ -160,9 +169,9 @@ func TestRefreshHostForPaneStrictDropsStaleSnapshot(t *testing.T) {
 		if listCalls.Add(1) == 1 {
 			close(firstStarted)
 			<-releaseFirst
-			return map[string]any{"terminals": []any{}}
+			return map[string]any{"terminals": []any{}, "truncated": false}
 		}
-		return map[string]any{"terminals": []any{codexTerm}}
+		return map[string]any{"terminals": []any{codexTerm}, "truncated": false}
 	})
 
 	errCh := make(chan error, 1)
@@ -253,28 +262,19 @@ func TestRefreshHostsSupersededSnapshotListsTheNewerOne(t *testing.T) {
 	n.mu.Unlock()
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "codex", "done")))
-	o.SetTerminals() // nothing listed yet; the layout cache primed, so the older refresh lists once
+	o.SetTerminals()
 	if err := n.refreshHosts(ctx); err != nil {
 		t.Fatalf("prime refreshHosts: %v", err)
 	}
-
 	codexTerm := orcaTerm("term_1", "tab1", "leaf1", "codex")
-	olderStarted, releaseOlder := make(chan struct{}), make(chan struct{})
-	var listCalls atomic.Int32
-	o.Handle("terminal.list", func(map[string]any) any {
-		if listCalls.Add(1) == 1 {
-			close(olderStarted)
-			<-releaseOlder
-			return map[string]any{"terminals": []any{}}
-		}
-		return map[string]any{"terminals": []any{codexTerm}}
-	})
+	olderPaused, releaseOlder := pauseFirstOrcaSnapshot(t, n)
 	errCh := make(chan error, 1)
 	go func() { errCh <- n.refreshHosts(ctx) }()
-	<-olderStarted
+	<-olderPaused
 
 	// A newer refresh's first half (refreshHostInventoryWithFailures): its snapshot is in hostAgents and its merge is
 	// taken, not yet written.
+	o.SetTerminals(codexTerm)
 	h := n.hosts.Get(host.Orca)
 	n.mu.Lock()
 	epoch, seq := n.engEpoch, n.nextHostSnapSeqLocked(host.Orca)
@@ -288,7 +288,7 @@ func TestRefreshHostsSupersededSnapshotListsTheNewerOne(t *testing.T) {
 	n.agentsGen++
 	n.mu.Unlock()
 
-	close(releaseOlder)
+	releaseOlder()
 	if err := <-errCh; err != nil {
 		t.Fatalf("older refreshHosts: %v", err)
 	}

@@ -2,20 +2,28 @@ package persona.feature.settings
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import persona.core.contracts.api.BindField
 import persona.core.contracts.api.BindPrompt
 import persona.core.contracts.api.ExtensionAuth
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ExtensionLoopbackOAuthTest {
 
@@ -239,6 +247,112 @@ class ExtensionLoopbackOAuthTest {
     }
 
     @Test
+    fun cancellationWhileListenerIsHandedBackClosesSocket() = runBlocking {
+        val bound = CompletableDeferred<ServerSocket>()
+        val serverClosed = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val cancelledCaught = AtomicBoolean(false)
+        val host = Job()
+        val job = CoroutineScope(host + Dispatchers.Default).launch {
+            try {
+                ExtensionLoopbackOAuth.run(
+                    auth = loopbackAuth(),
+                    authStep = { _, _, _ -> error("auth step must not start after cancellation") },
+                    onPrompt = {},
+                    openBrowser = {},
+                    timeoutMs = 60_000L,
+                    onServerBound = { server ->
+                        bound.complete(server)
+                        release.await()
+                    },
+                    onServerClosed = { serverClosed.complete(Unit) },
+                )
+            } catch (_: CancellationException) {
+                cancelledCaught.set(true)
+                throw CancellationException("propagated")
+            }
+        }
+        val server = try {
+            val boundServer = withTimeout(5_000) { bound.await() }
+            assertFalse("listener should be open inside onServerBound", boundServer.isClosed)
+            job.cancel()
+            // The ownership boundary must close the listener even while the IO handoff is still blocked.
+            withTimeout(5_000) { serverClosed.await() }
+            assertTrue("listener must close before withContext returns", boundServer.isClosed)
+            boundServer
+        } finally {
+            release.countDown()
+            job.cancel()
+            withTimeout(5_000) { job.join() }
+            host.cancel()
+        }
+        assertTrue(job.isCancelled)
+        assertTrue("CancellationException must propagate", cancelledCaught.get())
+        assertTrue("listener must stay closed", server.isClosed)
+    }
+
+    @Test
+    fun cancellationClosesAcceptedBrowserConnectionAndListener() = runBlocking {
+        var boundServer: ServerSocket? = null
+        val browserOpened = CompletableDeferred<Unit>()
+        val clientAccepted = CompletableDeferred<Unit>()
+        val cancelledCaught = AtomicBoolean(false)
+        val job = launch(Dispatchers.Default) {
+            try {
+                ExtensionLoopbackOAuth.run(
+                    auth = loopbackAuth(),
+                    authStep = { _, _, _ ->
+                        BindPrompt(
+                            step = "oauth",
+                            kind = "loopback_oauth",
+                            url = "https://accounts.example.com/authorize",
+                            state = "state-client",
+                        )
+                    },
+                    onPrompt = {},
+                    openBrowser = { browserOpened.complete(Unit) },
+                    timeoutMs = 60_000L,
+                    onServerBound = { boundServer = it },
+                    onClientAccepted = { clientAccepted.complete(Unit) },
+                )
+            } catch (_: CancellationException) {
+                cancelledCaught.set(true)
+                throw CancellationException("propagated")
+            }
+        }
+        browserOpened.await()
+        val server = boundServer!!
+        val client = Socket("127.0.0.1", server.localPort)
+        try {
+            // A partial request keeps the accepted browser connection blocked inside the request reader.
+            client.getOutputStream().write("GET /callback?state=partial".toByteArray())
+            client.getOutputStream().flush()
+            withTimeout(5_000) { clientAccepted.await() }
+            job.cancel()
+            withTimeout(5_000) { job.join() }
+            assertTrue(job.isCancelled)
+            assertTrue("CancellationException must propagate", cancelledCaught.get())
+            assertTrue("ServerSocket must be closed on cancel", server.isClosed)
+            client.soTimeout = 2_000
+            val closed = try {
+                client.getInputStream().read() == -1
+            } catch (_: SocketTimeoutException) {
+                throw AssertionError("accepted browser connection stayed open until read timeout")
+            } catch (_: IOException) {
+                true
+            }
+            assertTrue("accepted browser connection must close with the listener", closed)
+        } finally {
+            try {
+                client.close()
+            } catch (_: IOException) {
+            }
+            job.cancel()
+            withTimeout(5_000) { job.join() }
+        }
+    }
+
+    @Test
     fun timeoutClosesServerSocketWithoutPortLeak() = runBlocking {
         var boundServer: ServerSocket? = null
         val outcome = ExtensionLoopbackOAuth.run(
@@ -320,5 +434,61 @@ class ExtensionLoopbackOAuthTest {
             assertFalse(browserOpened)
             assertTrue(boundServer!!.isClosed)
         }
+    }
+
+    @Test
+    fun cancellationJustAfterAcceptIsNotReportedAsTimeout() = runBlocking {
+        val bound = CompletableDeferred<ServerSocket>()
+        val browserOpened = CompletableDeferred<Unit>()
+        val accepted = CompletableDeferred<Unit>()
+        val jobRef = java.util.concurrent.atomic.AtomicReference<Job>()
+        val cancelledCaught = AtomicBoolean(false)
+        val timedOut = AtomicBoolean(false)
+        val job = launch(Dispatchers.Default) {
+            try {
+                val outcome = ExtensionLoopbackOAuth.run(
+                    auth = loopbackAuth(),
+                    authStep = { _, _, _ ->
+                        BindPrompt(
+                            step = "oauth",
+                            kind = "loopback_oauth",
+                            url = "https://accounts.example.com/authorize",
+                            state = "state-accept-cancel",
+                        )
+                    },
+                    onPrompt = {},
+                    openBrowser = { browserOpened.complete(Unit) },
+                    timeoutMs = 60_000L,
+                    onServerBound = { bound.complete(it) },
+                    onClientAccepted = {
+                        accepted.complete(Unit)
+                        jobRef.get()?.cancel()
+                    },
+                )
+                if (outcome == ExtensionLoopbackOAuth.Outcome.TimedOut) timedOut.set(true)
+            } catch (_: CancellationException) {
+                cancelledCaught.set(true)
+                throw CancellationException("propagated")
+            }
+        }
+        val server = withTimeout(5_000) { bound.await() }
+        jobRef.set(job)
+        browserOpened.await()
+        val client = Socket("127.0.0.1", server.localPort)
+        try {
+            withTimeout(5_000) { accepted.await() }
+            withTimeout(5_000) { job.join() }
+        } finally {
+            try {
+                client.close()
+            } catch (_: IOException) {
+            }
+            job.cancel()
+            withTimeout(5_000) { job.join() }
+        }
+        assertTrue(job.isCancelled)
+        assertTrue("CancellationException must propagate", cancelledCaught.get())
+        assertFalse("cancellation close must not be written back as a timeout", timedOut.get())
+        assertTrue("ServerSocket must close after cancelled accept", server.isClosed)
     }
 }

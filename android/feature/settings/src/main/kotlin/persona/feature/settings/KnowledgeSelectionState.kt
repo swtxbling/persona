@@ -66,6 +66,7 @@ internal class KnowledgeSelectionModel(private val api: KnowledgeSelection) {
     private val mutable = MutableStateFlow(KnowledgeSelectionState())
     val state = mutable.asStateFlow()
     private var generation = 0L
+    private var candidateGeneration = 0L
     private var pendingReload = false
 
     suspend fun load() {
@@ -217,6 +218,8 @@ internal class KnowledgeSelectionModel(private val api: KnowledgeSelection) {
     }
 
     suspend fun loadCandidates(source: String) {
+        if (source.isBlank()) return
+        val ticket = ++candidateGeneration
         mutable.update {
             it.copy(candidateSource = source, candidates = null, candidatesLoading = true,
                 candidateUnavailable = false, candidateError = null)
@@ -224,17 +227,46 @@ internal class KnowledgeSelectionModel(private val api: KnowledgeSelection) {
         try {
             val result = api.candidates(source)
             // A slower answer for a source whose sheet was replaced cannot populate the new sheet.
-            if (state.value.candidateSource == source) mutable.update { it.copy(candidates = result) }
+            if (ticket == candidateGeneration) {
+                if (result.source == source) {
+                    mutable.update { it.copy(candidates = result, candidateError = null) }
+                } else {
+                    // A mismatched answer must become a retryable failure, not an endless spinner.
+                    mutable.update {
+                        it.copy(
+                            candidates = null,
+                            candidateError = ResText.of(
+                                R.string.settings_knowledge_selection_picker_failed,
+                                ResText.of(persona.core.designsystem.R.string.designsystem_reason_unknown),
+                            ),
+                        )
+                    }
+                }
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: KnowledgeSelectionUnsupported) {
-            if (state.value.candidateSource == source) mutable.update { it.copy(candidateUnavailable = true) }
+            if (ticket == candidateGeneration) mutable.update { it.copy(candidateUnavailable = true) }
         } catch (error: Exception) {
-            if (state.value.candidateSource == source) mutable.update {
+            if (ticket == candidateGeneration) mutable.update {
                 it.copy(candidateError = ResText.of(R.string.settings_knowledge_selection_picker_failed, failureReasonText(error)))
             }
         } finally {
-            if (state.value.candidateSource == source) mutable.update { it.copy(candidatesLoading = false) }
+            if (ticket == candidateGeneration) mutable.update { it.copy(candidatesLoading = false) }
+        }
+    }
+
+    /** Closing the chat picker fences any in-flight read/retry and clears its candidates for the next opening. */
+    fun clearCandidates() {
+        candidateGeneration++
+        mutable.update {
+            it.copy(
+                candidates = null,
+                candidateSource = null,
+                candidatesLoading = false,
+                candidateUnavailable = false,
+                candidateError = null,
+            )
         }
     }
 

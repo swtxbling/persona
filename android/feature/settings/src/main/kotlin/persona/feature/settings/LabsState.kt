@@ -3,14 +3,22 @@ package persona.feature.settings
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AssistantManagement
+import persona.core.contracts.api.AssistantRefused
+import persona.core.contracts.api.HubCodedFailure
+import persona.core.contracts.api.hubCodedFailure
 import persona.core.contracts.api.isAssistantConfigurationConflict
+import persona.core.designsystem.UiText
 
 /**
  * Assistant-scoped Labs trials backed by `GET`/`PUT /api/v1/assistant` with optimistic-lock CAS (`expected_*`).
@@ -46,6 +54,12 @@ internal fun AssistantConfig.labValue(flag: AssistantLabFlag): Boolean? = when (
     AssistantLabFlag.TimelineHighlights -> timelineHighlights
     AssistantLabFlag.AgentsHighlights -> agentsHighlights
     AssistantLabFlag.CollaborationRoles -> collaborationRoles
+}
+
+private fun AssistantConfig.withLabValue(flag: AssistantLabFlag, value: Boolean): AssistantConfig = when (flag) {
+    AssistantLabFlag.TimelineHighlights -> copy(timelineHighlights = value)
+    AssistantLabFlag.AgentsHighlights -> copy(agentsHighlights = value)
+    AssistantLabFlag.CollaborationRoles -> copy(collaborationRoles = value)
 }
 
 internal fun labConfigUpdate(
@@ -84,7 +98,7 @@ internal enum class LabsNoticeKind { Info, Error }
 internal data class LabsNotice(
     val kind: LabsNoticeKind,
     @param:StringRes val messageRes: Int,
-    val detail: String? = null,
+    val detail: UiText? = null,
 )
 
 @Immutable
@@ -93,7 +107,7 @@ internal data class LabsUiState(
     val savingFlags: Set<AssistantLabFlag> = emptySet(),
     val config: AssistantConfig? = null,
     val configAuthoritative: Boolean = config != null,
-    val loadError: String? = null,
+    val loadError: UiText? = null,
     val notice: LabsNotice? = null,
 ) {
     fun valueOf(flag: AssistantLabFlag): Boolean? = config?.labValue(flag)
@@ -110,11 +124,18 @@ internal class LabsController(
     private val api: LabsAssistantApi?,
     private val onSynced: suspend (config: AssistantConfig, fromWrite: Boolean) -> Unit = { _, _ -> },
     initialConfig: AssistantConfig? = null,
+    private val reconcileScope: CoroutineScope? = null,
 ) {
     private val mutableState = MutableStateFlow(LabsUiState(config = initialConfig, configAuthoritative = false))
     val state: StateFlow<LabsUiState> = mutableState.asStateFlow()
+    private val syncMutex = Mutex()
     private var generation = 0L
+    private var writeGeneration = 0L
     private var rolesGeneration = 0L
+    private var todosGeneration = 0L
+    private var conflictReadSequence = 0L
+    private var publishedConflictSequence = 0L
+    private val conflictPublishLock = Any()
 
     private fun ownerMatches(config: AssistantConfig): Boolean =
         config.manager.isNullOrBlank() || config.manager == owner
@@ -122,6 +143,8 @@ internal class LabsController(
     /** An assistant-settings refresh can arrive while this page has a read or write in flight. */
     fun syncCollaborationRoles(snapshot: AssistantConfig) {
         if (!ownerMatches(snapshot)) return
+        // Even an equal-valued snapshot invalidates reads that started before it: the snapshot is newer
+        // evidence about the roles field and an older read must not restore its stale value.
         rolesGeneration++
         if (state.value.config?.collaborationRoles == snapshot.collaborationRoles) return
         mutableState.update {
@@ -132,30 +155,49 @@ internal class LabsController(
     private fun AssistantConfig.withLatestRoles(atStart: Long): AssistantConfig =
         if (rolesGeneration == atStart) this else copy(collaborationRoles = state.value.config?.collaborationRoles)
 
+    private fun AssistantConfig.withLatestTodos(atStart: Long): AssistantConfig =
+        if (todosGeneration == atStart) this else {
+            val latest = state.value.config
+            if (latest == null) this else copy(
+                todosV2AutoSeen = latest.todosV2AutoSeen,
+                todosV2PendingReviewSlaHours = latest.todosV2PendingReviewSlaHours,
+                todosV2CanWaitSlaHours = latest.todosV2CanWaitSlaHours,
+                todosV2FoldChildren = latest.todosV2FoldChildren,
+                todosV2QuietHours = latest.todosV2QuietHours,
+                todosV2DigestWindowMinutes = latest.todosV2DigestWindowMinutes,
+            )
+        }
+
     suspend fun load() {
         val client = api ?: return
         val loadGen = ++generation
+        val writeAtStart = writeGeneration
         val rolesAtStart = rolesGeneration
+        val todosAtStart = todosGeneration
+        val conflictPublishedAtStart = publishedConflictSequence
         mutableState.update { it.copy(loading = true, loadError = null) }
         try {
-            val loaded = client.config().withLatestRoles(rolesAtStart)
-            if (loadGen != generation) return
+            val loaded = client.config().withLatestRoles(rolesAtStart).withLatestTodos(todosAtStart)
+            if (loadGen != generation || writeAtStart != writeGeneration ||
+                conflictPublishedAtStart != publishedConflictSequence
+            ) return
             if (!ownerMatches(loaded)) {
-                mutableState.update { it.copy(loading = false, loadError = "") }
+                mutableState.update { it.copy(loadError = UiText.Plain("")) }
                 return
             }
-            mutableState.update { it.copy(loading = false, config = loaded, configAuthoritative = true, loadError = null) }
-            syncBestEffort(loaded, fromWrite = false)
+            mutableState.update { it.copy(config = loaded, configAuthoritative = true, loadError = null) }
+            syncBestEffort(fromWrite = false)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (loadGen != generation) return
+            if (loadGen != generation || writeAtStart != writeGeneration ||
+                conflictPublishedAtStart != publishedConflictSequence
+            ) return
             mutableState.update {
-                it.copy(
-                    loading = false,
-                    loadError = e.message.orEmpty(),
-                )
+                it.copy(loadError = settingsFailureReasonText(e, UiText.Res(persona.core.designsystem.R.string.designsystem_reason_unknown)))
             }
+        } finally {
+            if (loadGen == generation) mutableState.update { it.copy(loading = false) }
         }
     }
 
@@ -165,85 +207,152 @@ internal class LabsController(
         val current = currentConfig.labValue(flag) ?: return
         if (current == nextValue || flag in mutableState.value.savingFlags) return
 
-        val writeGen = generation
         val rolesAtStart = rolesGeneration
+        val todosAtStart = todosGeneration
         mutableState.update { it.copy(savingFlags = it.savingFlags + flag, notice = null) }
+        var reconcileAfterWrite = false
         val confirmed = try {
             val response = client.updateConfig(labConfigUpdate(flag, nextValue = nextValue, expectedValue = current))
-            if (writeGen != generation) return
-            val updated = response.withLatestRoles(rolesAtStart)
+            val updated = response.withLatestRoles(rolesAtStart).withLatestTodos(todosAtStart)
             if (!ownerMatches(updated) || updated.labValue(flag) != nextValue) {
-                refreshAfterMismatchOrConflict(client, writeGen, R.string.settings_labs_save_unconfirmed)
+                refreshAfterMismatchOrConflict(client, R.string.settings_labs_save_unconfirmed)
             } else {
-                mutableState.update {
-                    it.copy(
-                        config = updated,
+                writeGeneration++
+                var merged: AssistantConfig? = null
+                mutableState.update { prev ->
+                    val next = (prev.config ?: updated).withLabValue(flag, nextValue)
+                    merged = next
+                    prev.copy(
+                        config = next,
                         configAuthoritative = true,
                         notice = LabsNotice(LabsNoticeKind.Info, R.string.settings_labs_saved),
                     )
                 }
-                updated
+                merged
             }
-        } catch (e: CancellationException) {
-            throw e
+        } catch (cancelled: CancellationException) {
+            // The write may already have reached the hub. Fence reads sent before it and reconcile from a
+            // fresh read on the page scope when the caller itself was cancelled.
+            writeGeneration++
+            mutableState.update { it.copy(savingFlags = it.savingFlags - flag) }
+            reconcileScope?.launch { load() }
+            throw cancelled
         } catch (e: Exception) {
-            if (writeGen != generation) return
             if (isAssistantConfigurationConflict(e)) {
-                refreshAfterMismatchOrConflict(client, writeGen, R.string.settings_labs_conflict)
+                refreshAfterMismatchOrConflict(client, R.string.settings_labs_conflict)
             } else {
                 mutableState.update {
                     it.copy(
                         notice = LabsNotice(
                             kind = LabsNoticeKind.Error,
                             messageRes = R.string.settings_labs_save_failed,
-                            detail = e.message?.takeIf(String::isNotBlank),
+                            detail = settingsFailureReasonText(e, UiText.Res(persona.core.designsystem.R.string.designsystem_reason_unknown)),
                         ),
                     )
+                }
+                if (isExplicitRefusal(e)) {
+                    // The hub definitely refused the write: a read already in flight is still current.
+                    if (!mutableState.value.configAuthoritative && !mutableState.value.loading) {
+                        reconcileAfterWrite = true
+                    }
+                } else {
+                    // Timeout or a lost response: the hub may have saved it. A read sent before the write
+                    // must not settle the page; fence it and fetch a post-write authoritative config.
+                    writeGeneration++
+                    reconcileAfterWrite = true
                 }
                 null
             }
         } finally {
             mutableState.update { it.copy(savingFlags = it.savingFlags - flag) }
         }
-        if (confirmed != null) syncBestEffort(confirmed, fromWrite = true)
+        if (reconcileAfterWrite) load()
+        if (confirmed != null) syncBestEffort(fromWrite = true)
     }
 
     fun dismissNotice() {
         mutableState.update { it.copy(notice = null) }
     }
 
+    /** Merges only the fields owned by the TodosV2 section from its save response. */
+    fun syncTodosV2Config(config: AssistantConfig): AssistantConfig? {
+        if (!ownerMatches(config)) return null
+        todosGeneration++
+        var merged: AssistantConfig? = null
+        mutableState.update { prev ->
+            val next = (prev.config ?: config).copy(
+                todosV2AutoSeen = config.todosV2AutoSeen,
+                todosV2PendingReviewSlaHours = config.todosV2PendingReviewSlaHours,
+                todosV2CanWaitSlaHours = config.todosV2CanWaitSlaHours,
+                todosV2FoldChildren = config.todosV2FoldChildren,
+                todosV2QuietHours = config.todosV2QuietHours,
+                todosV2DigestWindowMinutes = config.todosV2DigestWindowMinutes,
+            )
+            merged = next
+            prev.copy(config = next, configAuthoritative = true)
+        }
+        return merged
+    }
+
+    /** Backwards-compatible entry point for a TodosV2 save response. */
     fun syncAuthoritativeConfig(config: AssistantConfig) {
-        if (!ownerMatches(config)) return
-        mutableState.update { it.copy(config = config, configAuthoritative = true) }
+        syncTodosV2Config(config)
+    }
+
+    suspend fun publishLatestConfig() {
+        syncBestEffort(fromWrite = false)
     }
 
     private suspend fun refreshAfterMismatchOrConflict(
         client: LabsAssistantApi,
-        writeGen: Long,
         @StringRes messageRes: Int,
     ): AssistantConfig? {
+        val readGen = generation
+        val writeAtStart = writeGeneration
         val rolesAtStart = rolesGeneration
+        val todosAtStart = todosGeneration
+        val conflictSeq = ++conflictReadSequence
         val refreshed = try {
-            client.config().withLatestRoles(rolesAtStart).takeIf(::ownerMatches)
+            client.config().withLatestRoles(rolesAtStart).withLatestTodos(todosAtStart).takeIf(::ownerMatches)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             null
         }
-        if (writeGen != generation) return null
-        mutableState.update {
-            it.copy(
-                config = refreshed ?: it.config,
-                configAuthoritative = it.configAuthoritative || refreshed != null,
-                notice = LabsNotice(LabsNoticeKind.Error, messageRes),
-            )
+        val accepted = synchronized(conflictPublishLock) {
+            if (readGen != generation || writeAtStart != writeGeneration ||
+                conflictSeq < publishedConflictSequence
+            ) {
+                false
+            } else {
+                if (refreshed != null) publishedConflictSequence = conflictSeq
+                mutableState.update {
+                    it.copy(
+                        config = refreshed ?: it.config,
+                        configAuthoritative = it.configAuthoritative || refreshed != null,
+                        notice = LabsNotice(LabsNoticeKind.Error, messageRes),
+                    )
+                }
+                true
+            }
         }
+        if (!accepted) return null
         return refreshed
     }
 
-    private suspend fun syncBestEffort(config: AssistantConfig, fromWrite: Boolean) {
+    private fun isExplicitRefusal(error: Throwable): Boolean {
+        val chain = generateSequence(error) { it.cause }.take(16).toList()
+        if (chain.any { it is AssistantRefused }) return true
+        val coded: HubCodedFailure? = hubCodedFailure(error)
+        return coded?.status in 400..499
+    }
+
+    private suspend fun syncBestEffort(fromWrite: Boolean) {
         try {
-            onSynced(config, fromWrite)
+            syncMutex.withLock {
+                val latest = state.value.config ?: return@withLock
+                onSynced(latest, fromWrite)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

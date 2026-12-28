@@ -33,6 +33,18 @@ internal class OutlookSignInState {
     val registering: Boolean get() = config?.configured != true || editing
 }
 
+internal fun outlookConfigFailureText(error: Throwable): UiText =
+    UiText.of(
+        R.string.settings_src_mail_outlook_config_failed,
+        settingsFailureReasonText(error, UiText.Res(persona.core.designsystem.R.string.designsystem_reason_unknown)),
+    )
+
+internal fun outlookSignInFailureText(error: Throwable): UiText =
+    settingsFailureReasonText(error, UiText.Res(R.string.settings_src_mail_outlook_start_failed))
+
+internal fun outlookSaveFailureText(error: Throwable): UiText =
+    settingsFailureReasonText(error, UiText.Res(R.string.settings_src_mail_outlook_save_failed))
+
 @Composable
 internal fun rememberOutlookSignIn(connectors: ConnectorsManagement?, active: Boolean, onError: (String?) -> Unit): OutlookSignInState {
     val state = remember { OutlookSignInState() }
@@ -42,7 +54,7 @@ internal fun rememberOutlookSignIn(connectors: ConnectorsManagement?, active: Bo
         state.loadFailed = null
         try { state.config = connectors.microsoftConfig(); state.loaded = true }
         catch (e: CancellationException) { throw e }
-        catch (e: Exception) { state.loadFailed = res.getString(R.string.settings_src_mail_outlook_config_failed, e.message.orEmpty()) }
+        catch (e: Exception) { state.loadFailed = outlookConfigFailureText(e).resolve(res) }
     }
     return state
 }
@@ -68,7 +80,7 @@ internal fun LazyListScope.outlookSignIn(state: OutlookSignInState, connectors: 
                         try { GoogleSignIn.signInMicrosoft(context, api) }
                         catch (e: CancellationException) { throw e }
                         catch (_: UnsupportedOperationException) { onError(res.getString(R.string.settings_src_mail_outlook_unsupported)) }
-                        catch (e: Exception) { onError(e.message ?: res.getString(R.string.settings_src_mail_outlook_start_failed)) }
+                        catch (e: Exception) { onError(outlookSignInFailureText(e).resolve(res)) }
                         finally { state.busy = false }
                     }
                 }, enabled = !state.busy, loading = state.busy, modifier = Modifier.fillMaxWidth())
@@ -92,7 +104,7 @@ internal fun LazyListScope.outlookSignIn(state: OutlookSignInState, connectors: 
                 scope.launch {
                     try { state.config = api.setMicrosoftClientId(state.clientId.trim()); state.editing = false; onError(null) }
                     catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { onError(e.message ?: res.getString(R.string.settings_src_mail_outlook_save_failed)) }
+                    catch (e: Exception) { onError(outlookSaveFailureText(e).resolve(res)) }
                     finally { state.busy = false }
                 }
             }, enabled = !state.busy && state.clientId.isNotBlank(), loading = state.busy, kind = JButtonKind.Secondary, modifier = Modifier.fillMaxWidth())

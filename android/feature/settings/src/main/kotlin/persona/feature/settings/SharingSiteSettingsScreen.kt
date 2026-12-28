@@ -49,6 +49,12 @@ internal fun SharingSiteSettingsPage(
     LaunchedEffect(model, online) {
         if (online) model.load()
     }
+    LaunchedEffect(model, online, state.saving, state.loading, state.reconcilePending) {
+        if (online && !state.saving && !state.loading && state.reconcilePending) {
+            // Launch on the page scope so this effect's own key change (loading=true) cannot cancel the read.
+            scope.launch { model.load() }
+        }
+    }
     SharingSiteSettingsContent(
         state = state,
         onBack = onBack,

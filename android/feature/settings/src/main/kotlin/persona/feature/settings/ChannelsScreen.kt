@@ -142,6 +142,11 @@ internal fun ChannelPage(channels: ChannelManagement?, channelId: String, onBack
     var picking by remember { mutableStateOf(false) }
     var unbinding by remember { mutableStateOf(false) }
     LaunchedEffect(model) { model.load() }
+    // A finished binding reconciles in the page's own lifecycle: not tied to the QR/poll coroutine, and queued behind
+    // any read already in flight instead of being skipped.
+    LaunchedEffect(model, state.bindRefresh) {
+        if (state.bindRefresh > 0L) model.load()
+    }
     // A code on screen: ask the hub again on its own until it is scanned or sent, while the page is shown and for a
     // while after (the user scans with another app); back in front, ask at once (`pollWhileShown`).
     val polled = state.bind.prompt?.takeIf { state.bind.polled }
@@ -261,12 +266,17 @@ private fun LazyListScope.header(res: Resources, id: String, state: ChannelState
             if (ChannelText.binds(channel)) ChannelNote(stringResource(R.string.settings_src_channel_error_note))
         }
     }
-    state.error?.let { error ->
-        item("error") {
+    state.loadError?.let { error ->
+        item("load-error") {
             Column(Modifier.padding(top = Tokens.Space.s), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                 JInlineStatus(error.text(), tone = InlineTone.Failed)
                 if (channel == null) JButton(stringResource(R.string.settings_src_retry), onRetry, Modifier.fillMaxWidth(), kind = JButtonKind.Secondary, enabled = !state.loading)
             }
+        }
+    }
+    state.actionError?.let { error ->
+        item("action-error") {
+            JInlineStatus(error.text(), Modifier.padding(top = Tokens.Space.s), tone = InlineTone.Failed)
         }
     }
 }

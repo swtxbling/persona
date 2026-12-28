@@ -281,7 +281,9 @@ class ChannelsStateTest {
         assertEquals(listOf("pair" to null, "pair" to null), api.steps.takeLast(2))
         assertFalse(model.state.value.bind.active)
         assertEquals("陈", model.state.value.boundAs)
-        // Done reads the page again: bound now.
+        // Done asks the page's lifecycle effect to read again: bound now.
+        assertEquals(1L, model.state.value.bindRefresh)
+        model.load()
         assertEquals("connected", model.state.value.channel?.state)
         model.boundShown()
         assertNull(model.state.value.boundAs)
@@ -325,6 +327,8 @@ class ChannelsStateTest {
         assertEquals(listOf<Pair<String?, Map<String, String>?>>(null to null, "scan" to null), api.steps)
         assertFalse(model.state.value.bind.active)
         assertEquals("微信用户 a1b2c3", model.state.value.boundAs)
+        assertEquals(1L, model.state.value.bindRefresh)
+        model.load()
         assertEquals("connected", model.state.value.channel?.state)
         assertFalse(model.catchUp()) // done: nothing more to ask
         assertEquals(2, api.steps.size)

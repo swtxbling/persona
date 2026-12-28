@@ -97,6 +97,10 @@ internal fun KnowledgeSelectionPage(
     var itemEditor by remember { mutableStateOf<ItemEditor?>(null) }
     var chatPicker by remember { mutableStateOf(false) }
     var documentPicker by remember { mutableStateOf(false) }
+    fun closeChatPicker() {
+        model.clearCandidates()
+        chatPicker = false
+    }
 
     LaunchedEffect(model) { model.load() }
     LaunchedEffect(model) { api.changes.collect { model.onExternalChange() } }
@@ -109,7 +113,7 @@ internal fun KnowledgeSelectionPage(
             levelEditor = null
             ruleEditor = null
             itemEditor = null
-            chatPicker = false
+            closeChatPicker()
             documentPicker = false
         }
     }
@@ -195,7 +199,7 @@ internal fun KnowledgeSelectionPage(
                     Modifier.fillMaxWidth().padding(top = Tokens.Space.s),
                     verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
                 ) {
-                    JButton(stringResource(R.string.settings_knowledge_selection_add_chat), { chatPicker = true },
+                    JButton(stringResource(R.string.settings_knowledge_selection_add_chat), { model.clearCandidates(); chatPicker = true },
                         Modifier.fillMaxWidth(), kind = JButtonKind.Secondary, enabled = state.editable)
                     JButton(stringResource(R.string.settings_knowledge_selection_add_document), { documentPicker = true },
                         Modifier.fillMaxWidth(), kind = JButtonKind.Secondary, enabled = state.editable)
@@ -328,22 +332,48 @@ internal fun KnowledgeSelectionPage(
 
     if (chatPicker) {
         var source by rememberSaveable { mutableStateOf<String?>(null) }
-        LaunchedEffect(sources) { if (source == null && sources?.size == 1) source = sources!!.single().id }
-        LaunchedEffect(source) { source?.let { model.loadCandidates(it) } }
-        JSheet(onDismiss = { chatPicker = false }, title = stringResource(R.string.settings_knowledge_selection_add_chat_title), scrollable = true) {
+        var retryRequest by remember { mutableStateOf(0) }
+        val validSource = source?.takeIf { id -> sources?.any { it.id == id } == true }
+        LaunchedEffect(sources) {
+            val list = sources ?: return@LaunchedEffect
+            if (list.size == 1) {
+                val only = list.single().id
+                if (source != only) source = only
+            } else if (source != null && list.none { it.id == source }) {
+                source = null
+            }
+        }
+        // One picker task owns the valid source. Switching source or returning to the source list cancels
+        // both the automatic load and a manual retry; an invalid saved source never starts a request.
+        LaunchedEffect(validSource, retryRequest) {
+            if (validSource == null) {
+                model.clearCandidates()
+            } else {
+                model.loadCandidates(validSource)
+            }
+        }
+        // Only the current sheet's current source is shown; a previous source's result cannot flash while the
+        // new source's load is starting.
+        val currentSource = state.candidateSource == validSource
+        val candidates = state.candidates?.takeIf { currentSource && it.source == validSource }
+        val candidatesLoading = state.candidatesLoading && currentSource
+        val candidateUnavailable = state.candidateUnavailable && currentSource
+        val candidateError = state.candidateError.takeIf { currentSource }
+        JSheet(onDismiss = ::closeChatPicker, title = stringResource(R.string.settings_knowledge_selection_add_chat_title), scrollable = true) {
             val historyUnavailable = advertisedSources?.let { !it.available && it.reason == "history_unavailable" } == true
-            KnowledgeChatPickerContent(sources, source, state.candidates, state.candidatesLoading,
-                state.candidateUnavailable, state.candidateError, enabled = state.editable,
-                sourceError = sourcesError, onRetrySources = { sourcesRetry++ }, onSource = { source = it },
+            KnowledgeChatPickerContent(sources, validSource, candidates, candidatesLoading,
+                candidateUnavailable, candidateError, enabled = state.editable,
+                sourceError = sourcesError, onRetrySources = { sourcesRetry++ },
+                onSource = { source = it; retryRequest = 0 },
                 onCandidate = {
                     val item = model.chatItem(it)
                     itemEditor = ItemEditor(item, isNew = state.document?.item(item.id) == null)
-                    chatPicker = false
-                }, onRetry = { scope.launch { source?.let { model.loadCandidates(it) } } },
+                    closeChatPicker()
+                }, onRetry = { retryRequest++ },
                 historyUnavailable = historyUnavailable,
                 markets = markets,
                 manager = assistant.id.takeIf { it.isNotBlank() },
-                onNavigate = onNavigate?.let { navigate -> { route -> chatPicker = false; navigate(route) } })
+                onNavigate = onNavigate?.let { navigate -> { route -> closeChatPicker(); navigate(route) } })
         }
     }
 

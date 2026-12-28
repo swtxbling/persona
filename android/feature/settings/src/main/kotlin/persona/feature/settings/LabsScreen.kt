@@ -36,6 +36,7 @@ import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.offline
 import persona.core.designsystem.rowPadding
 import persona.core.designsystem.shownName
+import persona.core.designsystem.text
 
 /**
  * Settings › Labs (`SettingsPage.Labs`): reversible experimental trials split by scope —
@@ -56,7 +57,8 @@ internal fun LabsPage(
     val scopedApi = remember(services.assistantManagement, services.demo, owner) {
         if (services.demo) null else services.assistantManagement?.forManager(owner)?.labsApi()
     }
-    val controller = remember(owner, scopedApi, services.assistant) {
+    val scope = rememberCoroutineScope()
+    val controller = remember(owner, scopedApi, services.assistant, scope) {
         LabsController(
             owner = owner,
             api = scopedApi,
@@ -73,10 +75,10 @@ internal fun LabsPage(
                 }
             },
             initialConfig = seededConfig,
+            reconcileScope = scope,
         )
     }
     val uiState by controller.state.collectAsState()
-    val scope = rememberCoroutineScope()
     val styleStore = LocalAppStyleStore.current
     val canLoad = !services.demo && assistant.offline == null && scopedApi != null && connection == ConnectionState.Online
 
@@ -113,8 +115,9 @@ internal fun LabsPage(
                     pushGradingApi = pushGradingApi,
                     config = cfg,
                     onConfigSaved = { updated ->
-                        controller.syncAuthoritativeConfig(updated)
-                        scope.launch { services.assistant?.applyAssistantConfig(owner, updated) }
+                        if (controller.syncTodosV2Config(updated) != null) {
+                            scope.launch { controller.publishLatestConfig() }
+                        }
                     },
                 )
             }
@@ -229,7 +232,7 @@ private fun LazyListScope.labsAssistantSection(
         uiState.config == null && uiState.loadError != null -> {
             item("labs-assistant-error") {
                 JNotice(
-                    text = uiState.loadError.ifBlank { stringResource(R.string.settings_labs_load_failed) },
+                    text = uiState.loadError.text().ifBlank { stringResource(R.string.settings_labs_load_failed) },
                     title = stringResource(R.string.settings_labs_load_failed),
                     status = Status.NeedsYou,
                     actionLabel = stringResource(R.string.settings_labs_retry),
@@ -311,7 +314,8 @@ private fun AssistantLabSwitchRow(
 @Composable
 private fun LabsNoticeBanner(notice: LabsNotice) {
     val base = stringResource(notice.messageRes)
-    val text = notice.detail?.takeIf { it.isNotBlank() && it != base }?.let { "$base\n$it" } ?: base
+    val detail = notice.detail?.text()
+    val text = detail?.takeIf { it.isNotBlank() && it != base }?.let { "$base\n$it" } ?: base
     val status = if (notice.kind == LabsNoticeKind.Error) Status.NeedsYou else Status.Unknown
     JNotice(
         text = text,

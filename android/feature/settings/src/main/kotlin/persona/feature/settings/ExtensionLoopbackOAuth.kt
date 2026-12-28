@@ -14,9 +14,13 @@ import androidx.compose.ui.platform.LocalUriHandler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -32,6 +36,8 @@ import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -92,14 +98,30 @@ internal object ExtensionLoopbackOAuth {
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         onServerBound: ((ServerSocket) -> Unit)? = null,
+        onClientAccepted: ((Socket) -> Unit)? = null,
+        onServerClosed: (() -> Unit)? = null,
     ): Outcome {
         if (!auth.supportsLoopbackOAuth) return Outcome.FallbackToSteps
-        val server = withContext(ioDispatcher) {
-            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val sockets = LoopbackSockets(onClosed = onServerClosed)
+        // Own the cleanup before any socket exists: cancellation while the listener is being created or handed
+        // across the dispatcher boundary still closes it, and an accepted client closes with it.
+        val serverCloser = CoroutineScope(coroutineContext).launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                sockets.close()
+            }
         }
-        onServerBound?.invoke(server)
-        val completionHandle = coroutineContext[Job]?.invokeOnCompletion { closeQuietly(server) }
         try {
+            val server = withContext(ioDispatcher) {
+                val created = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+                if (!sockets.attachListener(created)) {
+                    closeQuietly(created)
+                    throw CancellationException("Loopback callback server closed")
+                }
+                onServerBound?.invoke(created)
+                created
+            }
             val callbackUrl = "http://127.0.0.1:${server.localPort}$CALLBACK_PATH"
             val first = authStep("", emptyMap(), callbackUrl)
             if (first.done || first.kind != ExtensionAuth.FlowLoopbackOAuth) {
@@ -112,22 +134,32 @@ internal object ExtensionLoopbackOAuth {
             val callback = try {
                 withTimeout(timeoutMs) {
                     withContext(ioDispatcher) {
-                        val innerHandle = coroutineContext[Job]?.invokeOnCompletion { closeQuietly(server) }
+                        val innerCloser = launch(start = CoroutineStart.UNDISPATCHED) {
+                            try {
+                                awaitCancellation()
+                            } finally {
+                                sockets.close()
+                            }
+                        }
                         try {
-                            awaitCallback(server, expectedState, timeoutMs)
+                            awaitCallback(sockets, server, expectedState, timeoutMs, onClientAccepted)
                         } finally {
-                            innerHandle?.dispose()
+                            innerCloser.cancel()
+                            sockets.close()
                         }
                     }
                 }
-            } catch (_: TimeoutCancellationException) {
-                closeQuietly(server)
+            } catch (timeout: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                sockets.close()
                 return Outcome.TimedOut
             } ?: run {
-                closeQuietly(server)
+                currentCoroutineContext().ensureActive()
+                sockets.close()
                 return Outcome.TimedOut
             }
-            closeQuietly(server)
+            currentCoroutineContext().ensureActive()
+            sockets.close()
             return when (callback) {
                 is CallbackResult.Success -> {
                     val finished = authStep(
@@ -142,14 +174,20 @@ internal object ExtensionLoopbackOAuth {
                 CallbackResult.MissingCode -> Outcome.MissingCode
             }
         } finally {
-            completionHandle?.dispose()
-            closeQuietly(server)
+            serverCloser.cancel()
+            sockets.close()
         }
     }
 
-    private fun awaitCallback(server: ServerSocket, expectedState: String, timeoutMs: Long): CallbackResult? {
+    private suspend fun awaitCallback(
+        sockets: LoopbackSockets,
+        server: ServerSocket,
+        expectedState: String,
+        timeoutMs: Long,
+        onClientAccepted: ((Socket) -> Unit)?,
+    ): CallbackResult? {
         val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(1L) * 1_000_000L
-        while (!server.isClosed) {
+        while (!server.isClosed && !sockets.isClosed) {
             val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L)
             if (remainingMs <= 0L) return null
             val socket = try {
@@ -158,16 +196,38 @@ internal object ExtensionLoopbackOAuth {
             } catch (_: SocketTimeoutException) {
                 return null
             } catch (e: IOException) {
-                if (server.isClosed) throw CancellationException("Loopback callback server closed", e)
+                if (server.isClosed || sockets.isClosed) throw CancellationException("Loopback callback server closed", e)
                 continue
             }
-            val result = handleConnection(socket, expectedState)
+            val result = handleConnection(sockets, socket, expectedState, onClientAccepted)
             if (result != null) return result
         }
         throw CancellationException("Loopback callback server closed")
     }
 
-    private fun handleConnection(socket: Socket, expectedState: String): CallbackResult? = socket.use { conn ->
+    private suspend fun handleConnection(
+        sockets: LoopbackSockets,
+        socket: Socket,
+        expectedState: String,
+        onClientAccepted: ((Socket) -> Unit)?,
+    ): CallbackResult? {
+        if (!sockets.attachClient(socket)) {
+            closeQuietly(socket)
+            return null
+        }
+        try {
+            onClientAccepted?.invoke(socket)
+            // Cancellation may have closed the socket from the ownership boundary just after accept.
+            currentCoroutineContext().ensureActive()
+            val result = socket.use { conn -> handleConnectionBody(conn, expectedState) }
+            currentCoroutineContext().ensureActive()
+            return result
+        } finally {
+            sockets.detachClient(socket)
+        }
+    }
+
+    private fun handleConnectionBody(conn: Socket, expectedState: String): CallbackResult? {
         conn.soTimeout = CLIENT_SO_TIMEOUT_MS
         val requestLine = try {
             readRequestLineAndDrainHeaders(conn)
@@ -214,7 +274,7 @@ internal object ExtensionLoopbackOAuth {
             return CallbackResult.MissingCode
         }
         writeResponse(conn, 200, "OK", HTML_OK)
-        CallbackResult.Success(code = code, state = gotState)
+        return CallbackResult.Success(code = code, state = gotState)
     }
 
     private fun readRequestLineAndDrainHeaders(conn: Socket): String? {
@@ -299,6 +359,14 @@ internal object ExtensionLoopbackOAuth {
         }
     }
 
+    private fun closeQuietly(socket: Socket) {
+        try {
+            if (!socket.isClosed) socket.close()
+        } catch (_: IOException) {
+            // Best-effort cleanup.
+        }
+    }
+
     /** Launches [url] in Custom Tabs when the browser supports it, falling back to a standard browser intent or [fallbackOpenUri]. */
     fun openAuthBrowser(context: Context, url: String, fallbackOpenUri: (String) -> Unit) {
         if (!StepView.isWebLink(url)) return
@@ -349,6 +417,7 @@ internal object ExtensionLoopbackOAuth {
             signIn.failExternal(ResText.of(R.string.settings_src_connector_not_signed_in, failureReasonText(error)))
             return@launch
         }
+        currentCoroutineContext().ensureActive()
         when (outcome) {
             Outcome.FallbackToSteps -> {
                 signIn.cancel()
@@ -365,6 +434,63 @@ internal object ExtensionLoopbackOAuth {
     }
 }
 
+/**
+ * One ownership boundary for the loopback listener and the browser client connection currently being served:
+ * whichever thread closes it, both sockets are released and a late attach closes immediately.
+ */
+private class LoopbackSockets(private val onClosed: (() -> Unit)? = null) {
+    private val closed = AtomicBoolean(false)
+    private val listener = AtomicReference<ServerSocket?>(null)
+    private val client = AtomicReference<Socket?>(null)
+
+    val isClosed: Boolean get() = closed.get()
+
+    fun attachListener(server: ServerSocket): Boolean {
+        listener.set(server)
+        if (closed.get()) {
+            listener.getAndSet(null)?.let(::closeListener)
+            return false
+        }
+        return true
+    }
+
+    fun attachClient(socket: Socket): Boolean {
+        client.set(socket)
+        if (closed.get()) {
+            client.getAndSet(null)?.let(::closeClient)
+            return false
+        }
+        return true
+    }
+
+    fun detachClient(socket: Socket) {
+        client.compareAndSet(socket, null)
+    }
+
+    fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        listener.getAndSet(null)?.let(::closeListener)
+        client.getAndSet(null)?.let(::closeClient)
+        onClosed?.invoke()
+    }
+
+    private fun closeListener(server: ServerSocket) {
+        try {
+            if (!server.isClosed) server.close()
+        } catch (_: IOException) {
+            // Best-effort cleanup.
+        }
+    }
+
+    private fun closeClient(socket: Socket) {
+        try {
+            if (!socket.isClosed) socket.close()
+        } catch (_: IOException) {
+            // Best-effort cleanup.
+        }
+    }
+}
+
 internal class ExtensionAuthController(
     private val scope: CoroutineScope,
     private val signIn: ConnectorSignInModel,
@@ -375,6 +501,7 @@ internal class ExtensionAuthController(
 
     fun start(auth: ExtensionAuth?) {
         activeJob?.cancel()
+        signIn.cancel()
         activeJob = ExtensionLoopbackOAuth.launchSignIn(scope, auth, signIn, authStep, openBrowser)
     }
 
@@ -387,6 +514,7 @@ internal class ExtensionAuthController(
     fun dispose() {
         activeJob?.cancel()
         activeJob = null
+        signIn.cancel()
     }
 }
 

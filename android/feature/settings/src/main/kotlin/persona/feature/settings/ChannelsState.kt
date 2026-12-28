@@ -22,6 +22,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import android.content.res.Resources
 import androidx.annotation.StringRes
 import java.time.Instant
@@ -270,12 +272,25 @@ internal data class ChannelState(
     val detail: ChannelDetail? = null,
     val loading: Boolean = false,
     val busy: ChannelBusy? = null,
-    val error: ResText? = null,
+    /** The latest page read failed; kept apart from action errors so one never hides the other. */
+    val loadError: ResText? = null,
+    /** The latest user action failed. */
+    val actionError: ResText? = null,
     val conflict: ChannelConflict? = null,
     val bind: BindState = BindState(),
     /** Binding just finished, as whom (empty when the hub did not say): the page says so once. */
     val boundAs: String? = null,
+    /** Changes when a completed binding needs a page-lifecycle refresh to reconcile the channel. */
+    val bindRefresh: Long = 0L,
+    /** Monotonic sequence for completed bindings, fencing stale write responses that predate them. */
+    val bindingSequence: Long = 0L,
+    /** Non-zero while a completed binding still needs a published detail that confirms it. */
+    val pendingBindTicket: Long = 0L,
+    /** Account named by the completed binding, when the hub gave one. */
+    val pendingBindAccount: String? = null,
 ) {
+    /** The error to show when the page only has one slot; action errors win while both exist. */
+    val error: ResText? get() = actionError ?: loadError
     val channel: HubChannel? get() = detail?.channel
     val editable: Boolean get() = channel?.let(ChannelText::editable) == true
     val effectiveEnabled: Boolean get() = conflict?.pendingChange?.enabled ?: channel?.enabled ?: false
@@ -287,22 +302,70 @@ internal data class ChannelState(
 internal class ChannelModel(private val api: ChannelManagement, private val id: String) {
     private val mutable = MutableStateFlow(ChannelState())
     val state = mutable.asStateFlow()
+    private var detailGeneration = 0L
+    private var bindTicket = 0L
+    private val loadMutex = Mutex()
+    private var loadRequest = 0L
+    private var completedLoadRequest = 0L
 
+    /**
+     * Reads the page. A read requested while another is in flight waits its turn and runs after it, so a refresh
+     * triggered by a completed binding or a reconnect is never silently skipped, even if the earlier caller is
+     * cancelled. Requests that arrive before a waiting read starts share that one read.
+     */
     suspend fun load() {
-        if (state.value.loading) return
-        mutable.update { it.copy(loading = true) }
-        try {
+        val request = ++loadRequest
+        loadMutex.withLock {
+            if (completedLoadRequest >= request) return
+            val started = loadRequest
+            var attempts = 0
+            while (true) {
+                val outcome = performLoad()
+                attempts++
+                if (outcome != LoadOutcome.Stale) break
+                // A binding refresh whose read was invalidated by a newer detail must try again, or the page
+                // would stay on an unbound snapshot with no further read scheduled.
+                if (state.value.pendingBindTicket == 0L || attempts >= 3) break
+            }
+            completedLoadRequest = started
+        }
+    }
+
+    private enum class LoadOutcome { Published, Stale, Failed }
+
+    private suspend fun performLoad(): LoadOutcome {
+        val detailAtStart = detailGeneration
+        mutable.update { it.copy(loading = true, loadError = null) }
+        return try {
             val detail = api.channel(id)
+            // A newer detail was published while this read was in flight: it is stale, keep the published one.
+            if (detailAtStart != detailGeneration) return LoadOutcome.Stale
+            detailGeneration++
             mutable.update { prev ->
                 val updatedConflict = prev.conflict?.copy(
                     latestDetail = detail,
                     currentRevision = detail.revision ?: prev.conflict.currentRevision,
                 )
-                prev.copy(detail = detail, conflict = updatedConflict, error = null)
+                prev.copy(detail = detail, conflict = updatedConflict, loadError = null)
+                    .withPublishedDetail(detail)
             }
+            LoadOutcome.Published
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) { mutable.update { it.copy(error = ChannelText.failure(error, if (it.detail == null) R.string.settings_src_read_failed else R.string.settings_src_channel_not_refreshed)) } }
+        catch (error: Exception) {
+            if (detailAtStart == detailGeneration) mutable.update {
+                it.copy(loadError = ChannelText.failure(error, if (it.detail == null) R.string.settings_src_read_failed else R.string.settings_src_channel_not_refreshed))
+            }
+            LoadOutcome.Failed
+        }
         finally { mutable.update { it.copy(loading = false) } }
+    }
+
+    private fun ChannelState.withPublishedDetail(detail: ChannelDetail): ChannelState {
+        if (pendingBindTicket == 0L || !ChannelText.isBound(detail.channel)) return this
+        val expected = pendingBindAccount?.takeIf { it.isNotBlank() }
+        val actual = detail.channel.account?.name?.takeIf { it.isNotBlank() }
+        if (expected != null && actual != expected) return this
+        return copy(pendingBindTicket = 0L, pendingBindAccount = null)
     }
 
     suspend fun setEnabled(on: Boolean) = change(ChannelBusy.Enabled, ChannelChange(enabled = on))
@@ -317,7 +380,8 @@ internal class ChannelModel(private val api: ChannelManagement, private val id: 
 
     suspend fun unbind(): Boolean = busy(ChannelBusy.Unbind) {
         val detail = api.unbind(id)
-        mutable.update { it.copy(detail = detail, conflict = null, bind = BindState(), error = null) }
+        detailGeneration++
+        mutable.update { it.copy(detail = detail, conflict = null, bind = BindState(), actionError = null).withPublishedDetail(detail) }
     }
 
     /** A line to the bound owner: the caller says it went. */
@@ -328,6 +392,7 @@ internal class ChannelModel(private val api: ChannelManagement, private val id: 
         val existing = state.value.conflict ?: return false
         return busy(existing.pendingBusy, verb = R.string.settings_src_channel_not_refreshed) {
             val fresh = api.channel(id)
+            detailGeneration++
             mutable.update { prev ->
                 prev.copy(
                     detail = fresh,
@@ -335,8 +400,9 @@ internal class ChannelModel(private val api: ChannelManagement, private val id: 
                         latestDetail = fresh,
                         currentRevision = fresh.revision ?: prev.conflict.currentRevision,
                     ),
-                    error = null,
-                )
+                    actionError = null,
+                    loadError = null,
+                ).withPublishedDetail(fresh)
             }
         }
     }
@@ -345,20 +411,42 @@ internal class ChannelModel(private val api: ChannelManagement, private val id: 
     suspend fun applyDraftToLatest(): Boolean {
         val existing = state.value.conflict ?: return false
         if (state.value.busy != null) return false
-        mutable.update { it.copy(busy = existing.pendingBusy, error = null) }
+        val bindingAtStart = state.value.bindingSequence
+        mutable.update { it.copy(busy = existing.pendingBusy, actionError = null) }
         return try {
             val latestRev = existing.latestDetail?.revision
                 ?: existing.currentRevision
-                ?: api.channel(id).also { fresh ->
+                ?: run {
+                    val fresh = api.channel(id)
+                    val current = state.value
+                    val staleUnboundResponse = !ChannelText.isBound(fresh.channel) &&
+                        (current.pendingBindTicket != 0L || current.bindingSequence != bindingAtStart)
+                    if (staleUnboundResponse) {
+                        // A binding completed while this conflict read was in flight; its post-bind read owns the page.
+                        mutable.update { it.copy(conflict = null, actionError = null) }
+                        return true
+                    }
+                    detailGeneration++
                     mutable.update { prev ->
                         prev.copy(
                             detail = fresh,
                             conflict = prev.conflict?.copy(latestDetail = fresh, currentRevision = fresh.revision),
-                        )
+                            loadError = null,
+                        ).withPublishedDetail(fresh)
                     }
-                }.revision
+                    fresh.revision
+                }
             val saved = api.update(id, existing.pendingChange.copy(expectedRevision = latestRev))
-            mutable.update { it.copy(detail = saved, conflict = null, error = null) }
+            val current = state.value
+            val staleUnboundResponse = !ChannelText.isBound(saved.channel) &&
+                (current.pendingBindTicket != 0L || current.bindingSequence != bindingAtStart)
+            if (staleUnboundResponse) {
+                // A binding completed while this recovery write was in flight; its post-bind read owns the page.
+                mutable.update { it.copy(conflict = null, actionError = null) }
+                return true
+            }
+            detailGeneration++
+            mutable.update { it.copy(detail = saved, conflict = null, actionError = null, loadError = null).withPublishedDetail(saved) }
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -369,12 +457,12 @@ internal class ChannelModel(private val api: ChannelManagement, private val id: 
                         latestDetail = null,
                         currentRevision = moved.currentRevision,
                     ),
-                    error = null,
+                    actionError = null,
                 )
             }
             false
         } catch (error: Exception) {
-            mutable.update { it.copy(error = ChannelText.failure(error, R.string.settings_src_channel_not_changed)) }
+            mutable.update { it.copy(actionError = ChannelText.failure(error, R.string.settings_src_channel_not_changed)) }
             false
         } finally {
             mutable.update { it.copy(busy = null) }
@@ -386,12 +474,14 @@ internal class ChannelModel(private val api: ChannelManagement, private val id: 
         val existing = state.value.conflict ?: return false
         val alreadyLoaded = existing.latestDetail
         if (alreadyLoaded != null) {
-            mutable.update { it.copy(detail = alreadyLoaded, conflict = null, error = null) }
+            detailGeneration++
+            mutable.update { it.copy(detail = alreadyLoaded, conflict = null, actionError = null, loadError = null).withPublishedDetail(alreadyLoaded) }
             return true
         }
         return busy(existing.pendingBusy, verb = R.string.settings_src_channel_not_refreshed) {
             val fresh = api.channel(id)
-            mutable.update { it.copy(detail = fresh, conflict = null, error = null) }
+            detailGeneration++
+            mutable.update { it.copy(detail = fresh, conflict = null, actionError = null, loadError = null).withPublishedDetail(fresh) }
         }
     }
 
@@ -408,17 +498,26 @@ internal class ChannelModel(private val api: ChannelManagement, private val id: 
                         pendingChange = mergeChannelDraft(conflict.pendingChange, change),
                         pendingBusy = what,
                     ),
-                    error = null,
+                    actionError = null,
                 )
             }
             return false
         }
         val mergedDraft = change.copy(expectedRevision = null)
         val expectedRev = state.value.detail?.revision
-        mutable.update { it.copy(busy = what, error = null) }
+        val bindingAtStart = state.value.bindingSequence
+        mutable.update { it.copy(busy = what, actionError = null) }
         return try {
             val detail = api.update(id, mergedDraft.copy(expectedRevision = expectedRev))
-            mutable.update { it.copy(detail = detail, conflict = null, error = null) }
+            val current = state.value
+            val staleUnboundResponse = !ChannelText.isBound(detail.channel) &&
+                (current.pendingBindTicket != 0L || current.bindingSequence != bindingAtStart)
+            if (staleUnboundResponse) {
+                // A binding completed while this write was in flight; its post-bind read owns the page.
+                return true
+            }
+            detailGeneration++
+            mutable.update { it.copy(detail = detail, conflict = null, actionError = null).withPublishedDetail(detail) }
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -431,12 +530,12 @@ internal class ChannelModel(private val api: ChannelManagement, private val id: 
                         latestDetail = null,
                         currentRevision = moved.currentRevision,
                     ),
-                    error = null,
+                    actionError = null,
                 )
             }
             false
         } catch (error: Exception) {
-            mutable.update { it.copy(error = ChannelText.failure(error, R.string.settings_src_channel_not_changed)) }
+            mutable.update { it.copy(actionError = ChannelText.failure(error, R.string.settings_src_channel_not_changed)) }
             false
         } finally {
             mutable.update { it.copy(busy = null) }
@@ -457,10 +556,10 @@ internal class ChannelModel(private val api: ChannelManagement, private val id: 
 
     private suspend fun busy(what: ChannelBusy, @StringRes verb: Int = R.string.settings_src_channel_not_changed, block: suspend () -> Unit): Boolean {
         if (state.value.busy != null) return false
-        mutable.update { it.copy(busy = what, error = null) }
+        mutable.update { it.copy(busy = what, actionError = null) }
         return try { block(); true }
         catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) { mutable.update { it.copy(error = ChannelText.failure(error, verb)) }; false }
+        catch (error: Exception) { mutable.update { it.copy(actionError = ChannelText.failure(error, verb)) }; false }
         finally { mutable.update { it.copy(busy = null) } }
     }
 
@@ -484,7 +583,10 @@ internal class ChannelModel(private val api: ChannelManagement, private val id: 
     fun boundShown() = mutable.update { it.copy(boundAs = null) }
 
     /** "Cancel": the step goes away (the hub forgets a pairing code by itself when it expires). */
-    fun cancelBind() = mutable.update { it.copy(bind = BindState()) }
+    fun cancelBind() {
+        bindTicket++
+        mutable.update { it.copy(bind = BindState()) }
+    }
 
     /**
      * While a code is on screen (a QR code to scan, a code to send to the bot), asks the hub again every interval until
@@ -518,18 +620,35 @@ internal class ChannelModel(private val api: ChannelManagement, private val id: 
      * step that is not done any more is dropped when that one has gone meanwhile.
      */
     private suspend fun step(step: String?, values: Map<String, String>?, quiet: Boolean = false, asked: BindPrompt? = null): Boolean {
-        if (!quiet) {
+        val ticket = if (!quiet) {
             if (state.value.bind.sending) return false
+            bindTicket++
             mutable.update { it.copy(bind = it.bind.copy(sending = true, error = null)) }
-        }
+            bindTicket
+        } else null
         return try {
             val prompt = api.bind(id, step, values)
-            // Cancelled or replaced while the ask was on its way: only a finished binding still counts.
-            if (asked != null && !prompt.done && state.value.bind.prompt !== asked) return false
             if (prompt.done) {
-                mutable.update { it.copy(bind = BindState(), boundAs = prompt.account.orEmpty()) }
-                load()
-            } else mutable.update {
+                // A finished binding is an authoritative hub result: keep it even when the user cancelled the
+                // prompt while the request was in flight. Only drop an unfinished stale step.
+                val sameRound = if (asked != null) state.value.bind.prompt === asked else ticket == bindTicket
+                mutable.update { prev ->
+                    val sequence = prev.bindingSequence + 1
+                    prev.copy(
+                        bind = if (sameRound) BindState() else prev.bind,
+                        boundAs = prompt.account.orEmpty(),
+                        bindRefresh = prev.bindRefresh + 1,
+                        bindingSequence = sequence,
+                        pendingBindTicket = sequence,
+                        pendingBindAccount = prompt.account,
+                    )
+                }
+                return true
+            }
+            if (ticket != null && ticket != bindTicket) return false
+            // Cancelled or replaced while the ask was on its way: only a finished binding still counts.
+            if (asked != null && state.value.bind.prompt !== asked) return false
+            mutable.update {
                 // A new step starts with nothing typed; the same step asked again (a mistake) keeps what was typed.
                 val same = it.bind.prompt?.step == prompt.step
                 it.copy(bind = BindState(prompt, if (same) it.bind.values else emptyMap()))
@@ -537,8 +656,12 @@ internal class ChannelModel(private val api: ChannelManagement, private val id: 
             true
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) {
-            if (!quiet) mutable.update { it.copy(bind = it.bind.copy(sending = false, error = ChannelText.failure(error, R.string.settings_src_channel_not_bound))) }
+            if (ticket != null && ticket == bindTicket) mutable.update {
+                it.copy(bind = it.bind.copy(sending = false, error = ChannelText.failure(error, R.string.settings_src_channel_not_bound)))
+            }
             false
+        } finally {
+            if (ticket != null && ticket == bindTicket) mutable.update { it.copy(bind = it.bind.copy(sending = false)) }
         }
     }
 }

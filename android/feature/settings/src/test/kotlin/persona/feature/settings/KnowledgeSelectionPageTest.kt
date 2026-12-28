@@ -23,6 +23,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -40,6 +41,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
+import persona.core.contracts.api.ConnectorsManagement
 import persona.core.contracts.api.KnowledgeDetail
 import persona.core.contracts.api.KnowledgeEntry
 import persona.core.contracts.api.KnowledgeList
@@ -67,6 +70,11 @@ class KnowledgeSelectionPageTest {
         var putFailure: Exception? = null
         var readFailure: Exception? = null
         var reads = 0
+        val candidateCalls = mutableListOf<String>()
+        val candidateGates = mutableMapOf<String, CompletableDeferred<Unit>>()
+        val candidateFailures = mutableMapOf<String, Exception>()
+        val candidateResults = mutableMapOf<String, KnowledgeSelectionCandidates>()
+        var candidateCancellations = 0
         override suspend fun selection(): JsonObject {
             reads++
             readFailure?.let { throw it }
@@ -78,7 +86,20 @@ class KnowledgeSelectionPageTest {
             stored = document
             return document
         }
-        override suspend fun candidates(source: String) = KnowledgeSelectionCandidates(source = source)
+        override suspend fun candidates(source: String): KnowledgeSelectionCandidates {
+            candidateCalls += source
+            // Snapshot the response before waiting: a late old request must still deliver the old result.
+            val failure = candidateFailures[source]
+            val result = candidateResults[source] ?: KnowledgeSelectionCandidates(source = source)
+            try {
+                candidateGates[source]?.await()
+            } catch (cancelled: CancellationException) {
+                candidateCancellations++
+                throw cancelled
+            }
+            failure?.let { throw it }
+            return result
+        }
         var documentList = KnowledgeList()
         var detail: KnowledgeDetail? = null
         var detailGate: CompletableDeferred<Unit>? = null
@@ -91,8 +112,29 @@ class KnowledgeSelectionPageTest {
         }
     }
 
-    private fun show(api: FakeSelection) {
-        rule.setContent { PersonaTheme(reduceMotion = true) { KnowledgeSelectionPage(api, null, onBack = {}) } }
+    private class FakeConnectors(private val rows: List<HubConnector>) : ConnectorsApiStub() {
+        override suspend fun connectors(all: Boolean): List<HubConnector> = rows
+    }
+
+    private fun chatCandidate(id: String, name: String, source: String) = KnowledgeSelectionCandidate(
+        id = id,
+        name = name,
+        kind = "group",
+        source = source,
+        read = "whole",
+    )
+
+    private fun dismissSheet() {
+        rule.waitForIdle()
+        rule.runOnUiThread { ShadowDialog.getLatestDialog().onBackPressed() }
+        rule.waitForIdle()
+        rule.waitUntil(5_000) {
+            rule.onAllNodesWithText("Add chat").fetchSemanticsNodes().isEmpty()
+        }
+    }
+
+    private fun show(api: FakeSelection, connectors: ConnectorsManagement? = null) {
+        rule.setContent { PersonaTheme(reduceMotion = true) { KnowledgeSelectionPage(api, connectors, onBack = {}) } }
         rule.waitUntil(5_000) { rule.onAllNodesWithText("Knowledge selection").fetchSemanticsNodes().isNotEmpty() }
         rule.waitUntil(5_000) { api.reads > 0 }
         rule.waitForIdle()
@@ -221,7 +263,7 @@ class KnowledgeSelectionPageTest {
         val api = FakeSelection(JsonObject(KnowledgeSelectionDocument.defaults().root + ("version" to JsonPrimitive(2))))
         show(api)
         rule.onNodeWithText("This version of the app can't edit this hub's knowledge selection. Update the app to make changes.").assertExists()
-        rule.onNodeWithText("Add chat…").assertDoesNotExist()
+        rule.onNodeWithText("Add chat\u2026").assertDoesNotExist()
         rule.onNodeWithText(RuntimeEnvironment.getApplication().resources.getString(R.string.settings_retry_read)).assertDoesNotExist()
         assertTrue(api.puts.isEmpty())
     }
@@ -332,17 +374,21 @@ class KnowledgeSelectionPageTest {
             )))
             detailGate = gate
         }
-        show(api)
-        rule.onNodeWithText("Add document…").performClick()
-        rule.onNodeWithText("Plan").performClick()
-        rule.waitUntil(5_000) { api.detailReads > 0 }
-        rule.onNodeWithText("Cancel").performClick()
-        rule.waitForIdle()
-        assertTrue(rule.onAllNodesWithText("Plan").fetchSemanticsNodes().isEmpty())
-        gate.complete(Unit)
-        rule.waitForIdle()
-        val title = RuntimeEnvironment.getApplication().resources.getString(R.string.settings_knowledge_selection_document_setting)
-        assertTrue(rule.onAllNodesWithText(title).fetchSemanticsNodes().isEmpty())
+        try {
+            show(api)
+            rule.onNodeWithText("Add document\u2026").performClick()
+            rule.onNodeWithText("Plan").performClick()
+            rule.waitUntil(5_000) { api.detailReads > 0 }
+            rule.onNodeWithText("Cancel").performClick()
+            rule.waitForIdle()
+            assertTrue(rule.onAllNodesWithText("Plan").fetchSemanticsNodes().isEmpty())
+            gate.complete(Unit)
+            rule.waitForIdle()
+            val title = RuntimeEnvironment.getApplication().resources.getString(R.string.settings_knowledge_selection_document_setting)
+            assertTrue(rule.onAllNodesWithText(title).fetchSemanticsNodes().isEmpty())
+        } finally {
+            gate.complete(Unit)
+        }
     }
 
     @Test fun readOnlyPickerChoicesAreDisabled() {
@@ -360,6 +406,120 @@ class KnowledgeSelectionPageTest {
         rule.onNodeWithTag("knowledge-candidate-one").assertIsNotEnabled()
     }
 
+    @Test fun closingPickerCancelsRetryAndReopeningStartsAFreshRead() {
+        val gate = CompletableDeferred<Unit>()
+        val api = FakeSelection(KnowledgeSelectionDocument.defaults().root).apply {
+            candidateFailures["lark"] = HubFailure(HubError.Server, "candidate read failed", 500)
+        }
+        val connectors = FakeConnectors(listOf(HubConnector(id = "lark", name = "Lark", capabilities = listOf("history"))))
+        try {
+            show(api, connectors)
+            rule.onNodeWithText("Add chat\u2026").performClick()
+            rule.waitUntil(5_000) { rule.onAllNodesWithText("Couldn't load: candidate read failed").fetchSemanticsNodes().isNotEmpty() }
+            assertEquals(listOf("lark"), api.candidateCalls)
+
+            api.candidateFailures.clear()
+            api.candidateGates["lark"] = gate
+            api.candidateResults["lark"] = KnowledgeSelectionCandidates(
+                source = "lark",
+                chats = listOf(chatCandidate("old", "Old chat", "lark")),
+            )
+            rule.onNodeWithText("Try again").performClick()
+            rule.waitUntil(5_000) { api.candidateCalls.size == 2 }
+
+            dismissSheet()
+            rule.waitUntil(5_000) { api.candidateCancellations == 1 }
+
+            api.candidateGates.clear()
+            api.candidateResults["lark"] = KnowledgeSelectionCandidates(
+                source = "lark",
+                chats = listOf(chatCandidate("new", "New chat", "lark")),
+            )
+            rule.onNodeWithText("Add chat\u2026").performClick()
+            rule.waitUntil(5_000) { api.candidateCalls.size == 3 }
+            rule.waitUntil(5_000) { rule.onAllNodesWithText("New chat").fetchSemanticsNodes().isNotEmpty() }
+            gate.complete(Unit)
+            rule.waitForIdle()
+            assertTrue(rule.onAllNodesWithText("Old chat").fetchSemanticsNodes().isEmpty())
+            assertTrue(rule.onAllNodesWithText("New chat").fetchSemanticsNodes().isNotEmpty())
+            assertEquals(3, api.candidateCalls.size)
+        } finally {
+            gate.complete(Unit)
+        }
+    }
+
+    @Test fun switchingSourceIgnoresLateCandidatesFromThePreviousSource() {
+        val gate = CompletableDeferred<Unit>()
+        val api = FakeSelection(KnowledgeSelectionDocument.defaults().root).apply {
+            candidateFailures["lark"] = HubFailure(HubError.Server, "lark failed", 500)
+            candidateResults["slack"] = KnowledgeSelectionCandidates(
+                source = "slack",
+                chats = listOf(chatCandidate("s1", "Slack chat", "slack")),
+            )
+        }
+        val connectors = FakeConnectors(listOf(
+            HubConnector(id = "lark", name = "Lark", capabilities = listOf("history")),
+            HubConnector(id = "slack", name = "Slack", capabilities = listOf("history")),
+        ))
+        try {
+            show(api, connectors)
+            rule.onNodeWithText("Add chat\u2026").performClick()
+            rule.waitUntil(5_000) { rule.onAllNodesWithText("Lark").fetchSemanticsNodes().isNotEmpty() }
+            rule.onNodeWithText("Lark").performClick()
+            rule.waitUntil(5_000) { rule.onAllNodesWithText("Couldn't load: lark failed").fetchSemanticsNodes().isNotEmpty() }
+            assertEquals(listOf("lark"), api.candidateCalls)
+
+            api.candidateFailures.clear()
+            api.candidateGates["lark"] = gate
+            api.candidateResults["lark"] = KnowledgeSelectionCandidates(
+                source = "lark",
+                chats = listOf(chatCandidate("l1", "Lark chat", "lark")),
+            )
+            rule.onNodeWithText("Try again").performClick()
+            rule.waitUntil(5_000) { api.candidateCalls.size == 2 }
+
+            rule.onNodeWithText("Source").performClick()
+            rule.waitUntil(5_000) { api.candidateCancellations == 1 }
+            rule.waitUntil(5_000) { rule.onAllNodesWithText("Slack").fetchSemanticsNodes().isNotEmpty() }
+            rule.onNodeWithText("Slack").performClick()
+            rule.waitUntil(5_000) { rule.onAllNodesWithText("Slack chat").fetchSemanticsNodes().isNotEmpty() }
+
+            gate.complete(Unit)
+            rule.waitForIdle()
+            assertTrue(rule.onAllNodesWithText("Lark chat").fetchSemanticsNodes().isEmpty())
+            assertTrue(rule.onAllNodesWithText("Slack chat").fetchSemanticsNodes().isNotEmpty())
+            assertEquals(listOf("lark", "lark", "slack"), api.candidateCalls)
+        } finally {
+            gate.complete(Unit)
+        }
+    }
+
+    @Test fun candidatesBelongingToAnotherSourceShowRetryableErrorAndRetryLoads() {
+        val api = FakeSelection(KnowledgeSelectionDocument.defaults().root).apply {
+            candidateResults["lark"] = KnowledgeSelectionCandidates(
+                source = "slack",
+                chats = listOf(chatCandidate("foreign", "Foreign chat", "slack")),
+            )
+        }
+        val connectors = FakeConnectors(listOf(HubConnector(id = "lark", name = "Lark", capabilities = listOf("history"))))
+        show(api, connectors)
+        rule.onNodeWithText("Add chat\u2026").performClick()
+        rule.waitUntil(5_000) { api.candidateCalls.size == 1 }
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("Couldn't load: Something went wrong").fetchSemanticsNodes().isNotEmpty() }
+        rule.waitForIdle()
+        assertTrue(rule.onAllNodesWithText("Foreign chat").fetchSemanticsNodes().isEmpty())
+        rule.onNodeWithText("Try again").assertIsEnabled()
+
+        api.candidateResults["lark"] = KnowledgeSelectionCandidates(
+            source = "lark",
+            chats = listOf(chatCandidate("own", "Own chat", "lark")),
+        )
+        rule.onNodeWithText("Try again").performClick()
+        rule.waitUntil(5_000) { api.candidateCalls.size == 2 }
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("Own chat").fetchSemanticsNodes().isNotEmpty() }
+        assertTrue(rule.onAllNodesWithText("Foreign chat").fetchSemanticsNodes().isEmpty())
+    }
+
     @Test fun readOnlyRollsBackAndDisablesEveryEditingEntryPoint() {
         val api = FakeSelection(KnowledgeSelectionDocument.defaults().root).apply {
             putFailure = HubFailure(HubError.Server, "read-only device", 403)
@@ -373,8 +533,8 @@ class KnowledgeSelectionPageTest {
         rule.waitForIdle()
         rule.onNodeWithText("This device can read knowledge selection but can't change it. Use a device with full access to make changes.").assertExists()
         rule.onNodeWithTag("knowledge-rule-messages-mentions").assertIsNotEnabled()
-        rule.onNodeWithText("Add chat…").assertIsNotEnabled()
-        rule.onNodeWithText("Add document…").assertIsNotEnabled()
+        rule.onNodeWithText("Add chat\u2026").assertIsNotEnabled()
+        rule.onNodeWithText("Add document\u2026").assertIsNotEnabled()
         rule.onNodeWithTag("knowledge-priority-messages-0").assertIsNotEnabled()
         val actions = rule.onNodeWithTag("knowledge-rule-messages-dm").fetchSemanticsNode()
             .config[SemanticsActions.CustomActions]
@@ -457,6 +617,6 @@ class KnowledgeSelectionEntryTest {
             rule.onAllNodesWithText("This hub doesn't have knowledge selection yet. Update the hub, then choose here what it keeps.")
                 .fetchSemanticsNodes().isNotEmpty()
         }
-        assertTrue(rule.onAllNodesWithText("Add chat…").fetchSemanticsNodes().isEmpty())
+        assertTrue(rule.onAllNodesWithText("Add chat\u2026").fetchSemanticsNodes().isEmpty())
     }
 }

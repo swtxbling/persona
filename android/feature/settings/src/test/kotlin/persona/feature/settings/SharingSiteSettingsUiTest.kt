@@ -7,9 +7,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.testTag
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -18,6 +20,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.api.AgentShareFailure
 import persona.core.contracts.api.SharingSite
+import persona.core.contracts.api.SharingSiteApi
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.PersonaTheme
 import java.io.File
@@ -163,5 +166,69 @@ class SharingSiteSettingsUiTest {
         rule.onNodeWithTag("sharing-site-use-current").performScrollTo().performClick()
         assertEquals("https://proxy.example.com", api.savedOrigins.last())
         rule.onNodeWithText("Sharing address saved.").assertExists()
+    }
+
+    private class GatedUiSharingApi : SharingSiteApi {
+        override val connectedHubUrl: String = "https://persona.example.com"
+        var current = SharingSite(
+            origin = "https://persona.example.com",
+            defaultOrigin = "https://persona.example.com",
+            source = SharingSite.SOURCE_DEFAULT,
+            ready = true,
+            http = false,
+            privateNetwork = false,
+            canEdit = true,
+        )
+        var siteCalls = 0
+        val saveEntered = CompletableDeferred<Unit>()
+        val saveGate = CompletableDeferred<Unit>()
+        override suspend fun site(): SharingSite {
+            siteCalls++
+            return current
+        }
+        override suspend fun setSite(origin: String): SharingSite {
+            saveEntered.complete(Unit)
+            saveGate.await()
+            current = current.copy(
+                origin = origin,
+                source = SharingSite.SOURCE_SETTINGS,
+                ready = true,
+                http = origin.startsWith("http://"),
+                privateNetwork = false,
+            )
+            return current
+        }
+    }
+
+    @Test fun reconnectDuringSaveReconcilesFromThePage() {
+        val api = GatedUiSharingApi()
+        val online = mutableStateOf(true)
+        try {
+            rule.setContent {
+                PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                    SharingSiteSettingsPage(api = api, onBack = {}, online = online.value)
+                }
+            }
+            rule.waitUntil(5_000) {
+                rule.onAllNodesWithTag("sharing-site-current-origin").fetchSemanticsNodes().isNotEmpty()
+            }
+            rule.onNodeWithTag("sharing-site-input").performScrollTo()
+            rule.onNode(hasSetTextAction()).performTextInput("https://new.example.com")
+            rule.onNodeWithTag("sharing-site-save").performScrollTo().performClick()
+            rule.waitUntil(5_000) { api.saveEntered.isCompleted }
+
+            // Reconnect while the save is in flight; the page remembers it and reads after the save ends.
+            online.value = false
+            rule.waitForIdle()
+            online.value = true
+            rule.waitForIdle()
+            api.saveGate.complete(Unit)
+            rule.waitUntil(5_000) { api.siteCalls >= 2 }
+            rule.waitForIdle()
+            rule.onNodeWithTag("sharing-site-current-origin").assertTextContains("https://new.example.com")
+            assertTrue(api.siteCalls >= 2)
+        } finally {
+            api.saveGate.complete(Unit)
+        }
     }
 }

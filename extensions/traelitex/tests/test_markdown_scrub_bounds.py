@@ -20,7 +20,12 @@ class MarkdownScrubBoundsTest(unittest.TestCase):
             ("tag_far_close", "<" * 600000 + ">"),
             ("angle_opens", ")" + "[a](<" * 8000),
             ("close_parens", "](" * 40000),
-            ("title_quotes", "[a](x \"" * 5000),
+            ("title_quotes", ")" + '[a](x "' * 5000),
+            ("title_closed", ")" + '[a](x "' * 5000 + ")"),
+            ("bracket_normal", ")" + "[a](x[" * 8000),
+            ("bracket_angle", ")" + "[a](<[" * 8000),
+            ("paren_bracket", ")" + "[a](x[)" * 8000),
+            ("angle_bracket", ")" + "[a](<[>" * 8000),
             ("bare_brackets", "http://a[" * 10000),
             ("many_bracket_groups", "[a](https://x.example/" + "[1]" * 20000 + "?sign=S)"),
         )
@@ -119,6 +124,50 @@ class MarkdownScrubBoundsTest(unittest.TestCase):
                          "[链接已移除][文档](https://y.example/b)")
         self.assertEqual(norm.scrub_text("https://x.example/a[文档](https://y.example/b)"),
                          "https://x.example/a[文档](https://y.example/b)")
+
+    def test_bare_url_bracket_tails_with_sensitive_params_are_scrubbed(self):
+        token_out = norm.scrub_text("https://cdn.example/f?x=1&a[0]=1&token=SECRET")
+        self.assertNotIn("SECRET", token_out)
+        self.assertNotIn("token=", token_out)
+        self.assertIn("https://cdn.example/f?x=1", token_out)
+        sig_out = norm.scrub_text("https://cdn.example/f?x=1[0=1&signature=SECRET")
+        self.assertNotIn("SECRET", sig_out)
+        self.assertNotIn("signature=", sig_out)
+        self.assertIn("https://cdn.example/f?x=1", sig_out)
+        residue_out = norm.scrub_text("https://cdn.example/f?sign=1&a[0]=SECRET")
+        self.assertNotIn("SECRET", residue_out)
+        self.assertNotIn("sign=", residue_out)
+        self.assertIn("[链接已移除]", residue_out)
+        for text in ("https://cdn.example/f?x=1[token=SECRET",
+                     "https://cdn.example/f?x=1[signature=SECRET",
+                     "https://cdn.example/f?token=1&a[0]=SECRET",
+                     "https://cdn.example/f[token=SECRET"):
+            out = norm.scrub_text(text)
+            self.assertNotIn("SECRET", out)
+            self.assertIn("[链接已移除]", out)
+
+    def test_bracket_groups_inside_destinations_do_not_end_links_early(self):
+        link = norm.scrub_text("[x](https://example.com/a?p[)=1]&sign=SECRET)")
+        self.assertEqual(link, "x")
+        self.assertNotIn("SECRET", link)
+        self.assertNotIn("sign=", link)
+        image = norm.scrub_text("![img](https://example.com/a?p[)=1]&token=SECRET)")
+        self.assertEqual(image, "[图片：img]")
+        self.assertNotIn("SECRET", image)
+        self.assertNotIn("token=", image)
+        angle = norm.scrub_text("[x](<https://example.com/a?p[>=1]&sign=SECRET>)")
+        self.assertEqual(angle, "x")
+        self.assertNotIn("SECRET", angle)
+        self.assertNotIn("sign=", angle)
+        legal = norm.scrub_text("[x](https://example.com/a?p[)=1]&a[0]=1&x=ok)")
+        self.assertIn("[x](https://example.com/a?", legal)
+        self.assertIn("x=ok)", legal)
+        for text in ("[x](https://example.com/a?p[)=1&sign=SECRET)",
+                     "[x](<https://example.com/a?p[>=1&sign=SECRET>)",
+                     "https://example.com/a?p[)=1&sign=SECRET)"):
+            out = norm.scrub_text(text)
+            self.assertNotIn("SECRET", out)
+            self.assertNotIn("sign=", out)
 
 
 if __name__ == "__main__":

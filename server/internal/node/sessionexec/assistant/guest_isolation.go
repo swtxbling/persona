@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/identity"
 )
 
 // ClaudeMdExcludeFiles returns the CLAUDE.md/AGENTS.md/rules paths that must
@@ -40,7 +42,7 @@ func ClaudeMdExcludeFiles(cwd, home, configDir string, realPath func(string) str
 		}
 	}
 	addAncestors(cwd)
-	if realPath != nil {
+	if cwd != "" && realPath != nil {
 		if realCwd := realPath(filepath.Clean(cwd)); realCwd != "" && realCwd != filepath.Clean(cwd) {
 			addAncestors(realCwd)
 		}
@@ -206,8 +208,11 @@ type guestDirKey struct{ name, cwd string }
 
 // Match runs the full guest-directory check only when cwd could be under a guest root, with links resolved.
 func (m *GuestDirMemo) Match(name, cwd string, bases []string, resolver PathResolver, nodePath func(string) string, check func(string, []string) bool) bool {
-	if cwd == "" {
+	if cwd == "" || check == nil {
 		return false
+	}
+	if nodePath == nil {
+		nodePath = identity.NodePath
 	}
 	key := guestDirKey{name, cwd}
 	if m != nil {
@@ -232,7 +237,16 @@ func (m *GuestDirMemo) Match(name, cwd string, bases []string, resolver PathReso
 		}
 	}
 	clean := filepath.Clean(nodePath(cwd))
-	cands := [][]string{SplitGuestPath(clean), SplitGuestPath(resolver.RealPath(clean))}
+	cands := [][]string{SplitGuestPath(clean)}
+	real := ""
+	if resolver.RealPath != nil {
+		real = resolver.RealPath(clean)
+	} else {
+		real = realPathFresh(clean)
+	}
+	if real != "" {
+		cands = append(cands, SplitGuestPath(real))
+	}
 	v := AnyFoldPrefix(cands, roots) && check(cwd, bases)
 	if m != nil {
 		if m.seen == nil {
@@ -271,8 +285,9 @@ func ResolveGuestSessionInfo(
 	}
 	var stCwd, stKind string
 	var stGuest []string
+	var stRoomState bool
 	if stateOf != nil && id != "" {
-		stCwd, stKind, stGuest, _, _ = stateOf(id)
+		stCwd, stKind, stGuest, stRoomState, _ = stateOf(id)
 	}
 	var candidates []string
 	addCwd := func(c string) {
@@ -295,7 +310,7 @@ func ResolveGuestSessionInfo(
 		cwd = candidates[0]
 	}
 	stKind = strings.TrimSpace(stKind)
-	isRoom = stKind == GuestMeeting
+	isRoom = stRoomState || stKind == GuestMeeting
 	isGuestDir := false
 	for _, c := range candidates {
 		if isRoomDir(c) {

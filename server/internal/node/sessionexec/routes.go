@@ -36,11 +36,14 @@ func (a Admission) On(b *Binding[context.Context]) Admission { a.connection = b;
 
 // Check is also used at the commit boundary after waiting for an adapter.
 func (a Admission) Check() error {
-	if b := a.connection; b != nil && (!b.Current() || b.Value().Err() != nil) {
+	if b := a.connection; b != nil && (!b.Current() || (b.Value() != nil && b.Value().Err() != nil)) {
 		return context.Canceled
 	}
 	if a.epoch == "" {
 		return nil
+	}
+	if a.routes == nil {
+		return StaleRoute(a.epoch, "", a.route)
 	}
 	return a.routes.check(a.session, a.route, a.epoch)
 }
@@ -103,6 +106,9 @@ func (f *Routes) NotePrefix(prefix string) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if _, retired := f.retiredPrefix[prefix]; retired {
+		return
+	}
 	if f.activePrefix != "" && f.activePrefix != prefix {
 		if f.retiredPrefix == nil {
 			f.retiredPrefix = map[string]struct{}{}

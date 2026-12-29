@@ -22,14 +22,30 @@ const (
 	maxMappingDepth     = 16
 )
 
-// readPilotFile reads one pilot file with a hard size cap. When budget is
-// non-nil, the bytes also count against the total retained import budget.
-func readPilotFile(tree fs.FS, name string, budget *int64) ([]byte, error) {
-	f, err := tree.Open(name)
+// readRegularFromRoot reads a single non-symlink regular file confined to
+// root with a hard size cap. When budget is non-nil, the bytes also count
+// against the total retained import budget.
+func readRegularFromRoot(root *os.Root, name string, budget *int64) ([]byte, error) {
+	osName := filepath.FromSlash(name)
+	info, err := root.Lstat(osName)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("non-regular pilot file")
+	}
+	f, err := root.Open(osName)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || !os.SameFile(info, fi) {
+		return nil, errors.New("non-regular pilot file")
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxImportFileBytes+1))
 	if err != nil {
 		return nil, err
@@ -102,7 +118,27 @@ func (s store) importPilot(root string) ([]string, error) {
 	defer tree.Close()
 	var pending []workspace
 	seen := map[string]bool{}
+	mappingCache := map[string][]byte{}
 	var total int64
+	readAncestorMapping := func(dir string) ([]byte, string, error) {
+		for at := dir; ; at = path.Dir(at) {
+			mapPath := path.Join(at, "projects.json")
+			if cached, ok := mappingCache[mapPath]; ok {
+				return cached, dirRelative(at, dir), nil
+			}
+			raw, err := readRegularFromRoot(tree, mapPath, &total)
+			if err == nil {
+				mappingCache[mapPath] = raw
+				return raw, dirRelative(at, dir), nil
+			}
+			if !errors.Is(err, fs.ErrNotExist) {
+				return nil, "", err
+			}
+			if at == "." {
+				return nil, "", fs.ErrNotExist
+			}
+		}
+	}
 	err = fs.WalkDir(tree.FS(), ".", func(file string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -116,7 +152,12 @@ func (s store) importPilot(root string) ([]string, error) {
 			return fs.SkipDir
 		}
 		if d.Type().IsRegular() && path.Base(file) == "direction.json" {
-			w, err := parsePilot(tree.FS(), path.Dir(file), &total)
+			dir := path.Dir(file)
+			fallbackName := path.Base(dir)
+			if dir == "." {
+				fallbackName = filepath.Base(src)
+			}
+			w, err := parsePilotFromRoot(tree, dir, fallbackName, readAncestorMapping, &total)
 			if err != nil {
 				return fmt.Errorf("%s: %w", file, err)
 			}
@@ -136,11 +177,11 @@ func (s store) importPilot(root string) ([]string, error) {
 	}
 	var ids []string
 	for _, incoming := range pending {
-		err = s.update(incoming.ID, true, func(w *workspace) error {
-			if w.Imported == incoming.Imported {
-				return unchanged
-			}
-			if w.Title != "" {
+		err = s.updateChecked(incoming.ID, true, func(w *workspace, existed bool) error {
+			if existed {
+				if w.Imported != "" && w.Imported == incoming.Imported {
+					return unchanged
+				}
 				return errors.New("workspace already exists with different data")
 			}
 			*w = incoming
@@ -170,12 +211,18 @@ type pilotMeta struct {
 // name in a {project, name, direction_id, folder} descriptor is the direction
 // label, not the project display name, so it never maps to project_name; only
 // an explicit project_name decoded into binding is kept.
-func (m pilotMeta) descriptorBinding() binding {
+func (m pilotMeta) descriptorBinding() (binding, error) {
+	if m.binding.Project != "" && m.Project != "" && m.binding.Project != m.Project {
+		return binding{}, errors.New("conflicting project bindings")
+	}
 	b := m.binding
 	if b.Project == "" {
 		b.Project = m.Project
 	}
-	return b
+	if b.Project != "" && strings.TrimSpace(b.Project) == "" || b.Revision < 0 {
+		return binding{}, errors.New("invalid binding")
+	}
+	return b, nil
 }
 
 // mapping accepts a keyed map or a list of direction records. ids match the
@@ -206,8 +253,10 @@ func mappingDepth(raw []byte, ids, folders []string, depth int) (binding, error)
 			if !matched {
 				continue
 			}
-			b := item.descriptorBinding()
-			var err error
+			b, err := item.descriptorBinding()
+			if err != nil {
+				return binding{}, err
+			}
 			if match, err = mergeBinding(match, b); err != nil {
 				return binding{}, err
 			}
@@ -226,13 +275,16 @@ func mappingDepth(raw []byte, ids, folders []string, depth int) (binding, error)
 	decode := func(v json.RawMessage) (binding, error) {
 		var b binding
 		if json.Unmarshal(v, &b.Project) == nil {
+			if b.Project != "" && strings.TrimSpace(b.Project) == "" {
+				return binding{}, errors.New("invalid binding")
+			}
 			return b, nil
 		}
 		var item pilotMeta
 		if err := json.Unmarshal(v, &item); err != nil {
 			return binding{}, err
 		}
-		return item.descriptorBinding(), nil
+		return item.descriptorBinding()
 	}
 	var match binding
 	seenKey := map[string]bool{}
@@ -348,9 +400,9 @@ func dirRelative(base, dir string) string {
 	return strings.TrimPrefix(dir, base+"/")
 }
 
-func parsePilot(tree fs.FS, dir string, budget *int64) (workspace, error) {
+func parsePilotFromRoot(dirRoot *os.Root, dir, fallbackName string, readMapping func(dir string) ([]byte, string, error), budget *int64) (workspace, error) {
 	var w workspace
-	data, err := readPilotFile(tree, path.Join(dir, "direction.json"), budget)
+	data, err := readRegularFromRoot(dirRoot, path.Join(dir, "direction.json"), budget)
 	if err != nil {
 		return w, err
 	}
@@ -358,20 +410,19 @@ func parsePilot(tree fs.FS, dir string, budget *int64) (workspace, error) {
 	if err = json.Unmarshal(data, &m); err != nil {
 		return w, err
 	}
-	w.ID = cmp.Or(m.Stable, m.Workspace, m.Direction, m.ID, path.Base(dir))
+	w.ID = cmp.Or(m.Stable, m.Workspace, m.Direction, m.ID, fallbackName)
 	if !validID.MatchString(w.ID) {
 		return w, errors.New("invalid workspace ID")
 	}
 	w.Title = cmp.Or(m.Title, m.Name, w.ID)
-	w.binding = m.binding
-	// direction.json may spell the project as "project" even when no
-	// project_id alias is present.
-	w.Project = cmp.Or(w.Project, m.Project)
-	for at := dir; ; at = path.Dir(at) {
-		mappingFile, err := readPilotFile(tree, path.Join(at, "projects.json"), nil)
-		if err == nil {
-			rel := dirRelative(at, dir)
-			keys := []string{w.ID, m.Stable, m.Workspace, m.Direction, m.ID, path.Base(dir)}
+	w.binding, err = m.descriptorBinding()
+	if err != nil {
+		return w, err
+	}
+	if readMapping != nil {
+		mappingFile, rel, mapErr := readMapping(dir)
+		if mapErr == nil {
+			keys := []string{w.ID, m.Stable, m.Workspace, m.Direction, m.ID, fallbackName}
 			b, err := mapping(mappingFile, keys, []string{rel})
 			if err != nil {
 				return w, err
@@ -382,22 +433,20 @@ func parsePilot(tree fs.FS, dir string, budget *int64) (workspace, error) {
 			w.Project = cmp.Or(w.Project, b.Project)
 			w.Name = cmp.Or(w.Name, b.Name)
 			w.Revision = max(w.Revision, b.Revision)
-			break
+		} else if !errors.Is(mapErr, fs.ErrNotExist) {
+			return w, mapErr
 		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return w, err
-		}
-		if at == "." {
-			break
-		}
+	}
+	if w.Revision < 0 || w.Project != "" && strings.TrimSpace(w.Project) == "" {
+		return w, errors.New("invalid binding")
 	}
 	if w.Project != "" {
 		w.Revision = max(1, w.Revision)
-	} else if w.Name != "" || w.Revision < 0 {
+	} else if w.Name != "" {
 		return w, errors.New("invalid binding")
 	}
 	for _, name := range []string{"CURRENT.md", "DECISIONS.md", "INDEX.md", "FILES.md"} {
-		raw, err := readPilotFile(tree, path.Join(dir, name), budget)
+		raw, err := readRegularFromRoot(dirRoot, path.Join(dir, name), budget)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -486,14 +535,5 @@ func (w *workspace) markdown(name, text string) error {
 		}
 		w.Index = append(w.Index, a)
 	}
-	for _, d := range w.Decisions {
-		if d.Supersedes != "" && (d.Status == "confirmed" || d.Status == "superseded") {
-			prior := w.find(d.Supersedes)
-			if prior == nil || prior.ID == d.ID || prior.Status != "confirmed" && prior.Status != "superseded" {
-				return errors.New("invalid supersession")
-			}
-			prior.Status = "superseded"
-		}
-	}
-	return nil
+	return validateDecisions(w.Decisions)
 }

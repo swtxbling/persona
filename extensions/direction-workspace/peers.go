@@ -34,6 +34,9 @@ func (a *app) projectPeers(ctx context.Context, projectID, exclude string) ([]pe
 		return nil, errors.New("invalid exclude_workspace_id")
 	}
 	s, _ := a.snapshot()
+	if s == "" {
+		return nil, errors.New("extension data directory is required")
+	}
 	dir := filepath.Join(string(s), "directions")
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {

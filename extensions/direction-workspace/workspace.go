@@ -82,7 +82,7 @@ func (w *workspace) bind(project, name string) error {
 		return errors.New("invalid project")
 	}
 	if w.Project != project || w.Name != name {
-		w.binding = binding{project, name, w.Revision + 1}
+		w.binding = binding{project, name, max(1, w.Revision+1)}
 		w.Projection = nil
 	}
 	return nil
@@ -159,7 +159,7 @@ type access struct {
 
 func (w *workspace) authorize(scope string, s selection) (access, error) {
 	project := scope == ""
-	if project && w.Project == "" || !project && !validID.MatchString(scope) || strings.TrimSpace(s.Brief) == "" {
+	if project && (w.Project == "" || w.Revision <= 0) || !project && !validID.MatchString(scope) || strings.TrimSpace(s.Brief) == "" {
 		return access{}, errors.New("a brief and a bound project or worker scope are required")
 	}
 	for _, id := range s.Decisions {
@@ -198,10 +198,13 @@ func (w *workspace) allowed(k access, project bool) (selection, error) {
 		return selection{}, denied
 	}
 	if project {
-		if k.Scope != "" || w.Projection == nil || k.Project == "" || k.Project != w.Project || k.Revision != w.Revision || !digestMatches(k.Code, w.Projection.Digest) {
+		if k.Scope != "" || w.Projection == nil || k.Project == "" || k.Project != w.Project || w.Revision <= 0 || k.Revision != w.Revision || !digestMatches(k.Code, w.Projection.Digest) {
 			return selection{}, denied
 		}
 		return w.Projection.selection, nil
+	}
+	if !validID.MatchString(k.Scope) {
+		return selection{}, denied
 	}
 	g, ok := w.Handoffs[k.Scope]
 	if !ok || k.Project != "" || k.Revision != 0 || !digestMatches(k.Code, g.Digest) {

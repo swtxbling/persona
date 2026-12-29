@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 
@@ -90,7 +91,8 @@ func (a *app) projectContext(ctx context.Context, raw json.RawMessage) (any, err
 		}
 		w, err := s.load(e.Name())
 		g := w.Projection
-		if err != nil || g == nil || g.Digest == "" || g.KB == nil || *g.KB != w.publicationBinding() || w.Project == "" || !validProjectID(w.Project) || w.Revision <= 0 {
+		if err != nil || g == nil || g.Digest == "" || g.KB == nil || *g.KB != w.publicationBinding() ||
+			w.Project == "" || !validProjectID(w.Project) || w.Revision <= 0 || strings.TrimSpace(g.selection.Brief) == "" {
 			continue
 		}
 		view := w.selectedBrief(access{Project: w.Project, Revision: w.Revision}, g.selection, true)

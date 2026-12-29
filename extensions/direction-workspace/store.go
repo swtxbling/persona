@@ -33,11 +33,25 @@ func (l *limitedWriter) Write(p []byte) (int, error) {
 }
 
 func readWorkspaceFile(name string) ([]byte, error) {
+	info, err := os.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("workspace state must be a regular file")
+	}
 	f, err := os.Open(name)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || !os.SameFile(info, fi) {
+		return nil, errors.New("workspace state must be a regular file")
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxWorkspaceBytes+1))
 	if err != nil {
 		return nil, err
@@ -74,6 +88,10 @@ func (s store) load(id string) (workspace, error) {
 // update serializes CLI and hub writers on the directory inode. Readers see
 // either complete version of the file. An unchanged import does no writes.
 func (s store) update(id string, create bool, change func(*workspace) error) error {
+	return s.updateChecked(id, create, func(w *workspace, _ bool) error { return change(w) })
+}
+
+func (s store) updateChecked(id string, create bool, change func(w *workspace, existed bool) error) error {
 	dir, err := s.dir(id)
 	if err != nil {
 		return err
@@ -89,12 +107,14 @@ func (s store) update(id string, create bool, change func(*workspace) error) err
 	}
 	defer lock.close()
 	w, err := s.load(id)
+	existed := true
 	if create && errors.Is(err, os.ErrNotExist) {
 		w.ID = id
+		existed = false
 	} else if err != nil {
 		return err
 	}
-	if err := change(&w); err != nil {
+	if err := change(&w, existed); err != nil {
 		if errors.Is(err, unchanged) {
 			return nil
 		}

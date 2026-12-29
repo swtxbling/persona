@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -136,9 +137,6 @@ func (s store) initDir(dir string, req initRequest) (initResult, error) {
 	if err = ensureSeparate(src, dst); err != nil {
 		return initResult{}, err
 	}
-	if err = os.MkdirAll(src, 0755); err != nil {
-		return initResult{}, err
-	}
 	id := strings.TrimSpace(req.WorkspaceID)
 	if id == "" {
 		id = filepath.Base(src)
@@ -146,10 +144,47 @@ func (s store) initDir(dir string, req initRequest) (initResult, error) {
 	if !validID.MatchString(id) {
 		return initResult{}, errors.New("workspace_id must be 1-96 ASCII letters, digits, underscores or hyphens")
 	}
+	project := strings.TrimSpace(req.Project)
+	projectName := strings.TrimSpace(req.ProjectName)
+	if req.Project != "" && project == "" || project == "" && projectName != "" {
+		return initResult{}, errors.New("invalid project")
+	}
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = id
 	}
+	// If the directory already exists, validate any existing direction.json
+	// before creating scaffold files or wip/ so a mismatch never mutates a
+	// foreign direction directory.
+	if info, statErr := os.Stat(src); statErr == nil {
+		if !info.IsDir() {
+			return initResult{}, errors.New("direction path is not a directory")
+		}
+		checkRoot, err := os.OpenRoot(src)
+		if err != nil {
+			return initResult{}, err
+		}
+		err = verifyDirectionIdentity(checkRoot, filepath.Base(src), id)
+		closeErr := checkRoot.Close()
+		if err != nil {
+			return initResult{}, err
+		}
+		if closeErr != nil {
+			return initResult{}, closeErr
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return initResult{}, statErr
+	}
+
+	if err = os.MkdirAll(src, 0755); err != nil {
+		return initResult{}, err
+	}
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		return initResult{}, err
+	}
+	defer root.Close()
+
 	result := initResult{WorkspaceID: id, Title: title}
 
 	// Minimal direction.json: the importer also accepts the "project" alias
@@ -163,8 +198,8 @@ func (s store) initDir(dir string, req initRequest) (initResult, error) {
 	}{
 		WorkspaceID: id,
 		Title:       title,
-		Project:     strings.TrimSpace(req.Project),
-		ProjectName: strings.TrimSpace(req.ProjectName),
+		Project:     project,
+		ProjectName: projectName,
 	}
 	if fileMeta.Project != "" {
 		fileMeta.Revision = 1
@@ -181,54 +216,77 @@ func (s store) initDir(dir string, req initRequest) (initResult, error) {
 		indexFile:     []byte("# Artifact index\n\n| id | summary | source | status | date |\n| --- | --- | --- | --- | --- |\n"),
 	}
 	for _, name := range []string{directionFile, currentFile, decisionsFile, historyFile, indexFile} {
-		path := filepath.Join(src, name)
-		if _, err := os.Lstat(path); err == nil {
+		f, openErr := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if errors.Is(openErr, os.ErrExist) {
 			result.Existing = append(result.Existing, name)
 			continue
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return result, err
 		}
-		if err = os.WriteFile(path, scaffold[name], 0600); err != nil {
-			return result, err
+		if openErr != nil {
+			return result, openErr
+		}
+		_, writeErr := f.Write(scaffold[name])
+		if closeErr := f.Close(); writeErr == nil {
+			writeErr = closeErr
+		}
+		if writeErr != nil {
+			return result, writeErr
 		}
 		result.Created = append(result.Created, name)
 	}
-	if err = os.MkdirAll(filepath.Join(src, wipDir), 0755); err != nil {
+	if err = root.Mkdir(wipDir, 0755); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return result, err
+		}
+		info, lerr := root.Lstat(wipDir)
+		if lerr != nil {
+			return result, lerr
+		}
+		if !info.IsDir() {
+			return result, errors.New("wip path is not a directory")
+		}
+	}
+	// Re-verify direction.json in case another writer created it concurrently.
+	if err = verifyDirectionIdentity(root, filepath.Base(src), id); err != nil {
 		return result, err
 	}
-	// Validate an existing direction.json so a re-run never silently adopts a
-	// different workspace identity.
-	raw, err := os.ReadFile(filepath.Join(src, directionFile))
+	return result, nil
+}
+
+func verifyDirectionIdentity(root *os.Root, fallbackBase, wantID string) error {
+	raw, err := readRegularFromRoot(root, directionFile, nil)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		return result, err
+		return err
 	}
 	var existing pilotMeta
 	if err = json.Unmarshal(raw, &existing); err != nil {
-		return result, err
+		return err
 	}
-	// Stable ID precedence matches parsePilot and the documented contract.
-	if cmpID := cmpOr(existing.Stable, existing.Workspace, existing.Direction, existing.ID, filepath.Base(src)); cmpID != id {
-		return result, errors.New("existing direction.json names a different workspace_id")
+	// Stable ID precedence matches parsePilotFromRoot and the documented contract.
+	if cmpID := cmpOr(existing.Stable, existing.Workspace, existing.Direction, existing.ID, fallbackBase); cmpID != wantID {
+		return errors.New("existing direction.json names a different workspace_id")
 	}
-	return result, nil
+	return nil
 }
 
 // mappingRoot finds the nearest ancestor carrying projects.json. Mapping
 // files are only ever parsed for binding metadata; their path values are
 // never opened.
-func mappingRoot(src string) (string, string) {
+func mappingRoot(src string) (string, string, bool) {
 	cur := src
 	for {
-		if _, err := os.Stat(filepath.Join(cur, "projects.json")); err == nil {
+		if info, err := os.Lstat(filepath.Join(cur, "projects.json")); err == nil && !info.IsDir() {
 			rel, err := filepath.Rel(cur, src)
 			if err == nil {
-				return cur, rel
+				return cur, rel, true
 			}
-			return cur, "."
+			return cur, ".", true
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return src, "."
+			return "", "", false
 		}
 		cur = parent
 	}
@@ -254,15 +312,32 @@ func (s store) syncDir(dir string) (syncResult, error) {
 	if err = ensureSeparate(src, dst); err != nil {
 		return syncResult{}, err
 	}
-	root, rel := mappingRoot(src)
-	tree, err := os.OpenRoot(root)
+	// Confine all direction file reads strictly to src so symlinks cannot
+	// escape into sibling directions even when an ancestor projects.json exists.
+	dirRoot, err := os.OpenRoot(src)
 	if err != nil {
 		return syncResult{}, err
 	}
-	defer tree.Close()
+	defer dirRoot.Close()
+
 	var total int64
-	// fs.FS paths use slash separators even when filepath.Rel reports OS ones.
-	incoming, err := parsePilot(tree.FS(), filepath.ToSlash(rel), &total)
+	mapDir, mapRel, hasMap := mappingRoot(src)
+	readMapping := func(_ string) ([]byte, string, error) {
+		if !hasMap {
+			return nil, "", fs.ErrNotExist
+		}
+		mapRoot, err := os.OpenRoot(mapDir)
+		if err != nil {
+			return nil, "", err
+		}
+		defer mapRoot.Close()
+		raw, err := readRegularFromRoot(mapRoot, "projects.json", &total)
+		if err != nil {
+			return nil, "", err
+		}
+		return raw, filepath.ToSlash(mapRel), nil
+	}
+	incoming, err := parsePilotFromRoot(dirRoot, ".", filepath.Base(src), readMapping, &total)
 	if err != nil {
 		return syncResult{}, err
 	}
@@ -272,26 +347,18 @@ func (s store) syncDir(dir string) (syncResult, error) {
 		if mergeErr != nil {
 			return mergeErr
 		}
+		result.CurrentBytes = len(w.Current)
+		result.Decisions = len(w.Decisions)
+		result.Artifacts = len(w.Index)
 		if !changed {
 			return unchanged
 		}
 		result.Changed = true
 		result.ProjectionRefreshed = refreshed
-		result.CurrentBytes = len(w.Current)
-		result.Decisions = len(w.Decisions)
-		result.Artifacts = len(w.Index)
 		return nil
 	})
 	if err != nil {
 		return syncResult{}, err
-	}
-	// Even a no-op sync reports what the store holds.
-	if !result.Changed {
-		if w, loadErr := s.load(incoming.ID); loadErr == nil {
-			result.CurrentBytes = len(w.Current)
-			result.Decisions = len(w.Decisions)
-			result.Artifacts = len(w.Index)
-		}
 	}
 	return result, nil
 }
@@ -333,7 +400,7 @@ func mergeSynced(w *workspace, in workspace) (changed, refreshed bool, err error
 	if w.Imported != in.Imported {
 		w.Imported = in.Imported
 	}
-	if w.Projection != nil && w.Projection.KB != nil &&
+	if w.Projection != nil && w.Projection.Digest != "" && w.Projection.KB != nil &&
 		*w.Projection.KB == w.publicationBinding() &&
 		w.Project != "" && validProjectID(w.Project) && w.Revision > 0 &&
 		strings.TrimSpace(w.Current) != "" && w.Projection.Brief != w.Current {
@@ -375,39 +442,77 @@ func mergeDecisions(existing, incoming []decision) ([]decision, bool, error) {
 }
 
 // validateDecisions mirrors the DECISIONS.md parser rules for the merged
-// set, including cross-source supersession. It mutates statuses only on the
-// copy it is given.
+// set, including cross-source supersession and cycle rejection. It mutates
+// statuses only on the copy it is given.
 func validateDecisions(ds []decision) error {
-	seen := map[string]bool{}
-	for _, d := range ds {
+	byID := make(map[string]int, len(ds))
+	for i, d := range ds {
 		if !validID.MatchString(d.ID) || strings.TrimSpace(d.Text) == "" || strings.TrimSpace(d.Reason) == "" {
 			return errors.New("invalid decision")
 		}
 		if d.Status != "confirmed" && d.Status != "proposed" && d.Status != "withdrawn" && d.Status != "superseded" {
 			return errors.New("invalid decision status")
 		}
-		if seen[d.ID] {
+		if d.Supersedes == d.ID {
+			return errors.New("invalid supersession")
+		}
+		if _, dup := byID[d.ID]; dup {
 			return errors.New("duplicate decision ID")
 		}
-		seen[d.ID] = true
+		byID[d.ID] = i
 	}
-	find := func(id string) *decision {
-		for i := range ds {
-			if ds[i].ID == id {
-				return &ds[i]
-			}
+	activeEdge := func(d decision) (int, bool) {
+		if d.Supersedes == "" || (d.Status != "confirmed" && d.Status != "superseded") {
+			return -1, false
 		}
-		return nil
+		idx, ok := byID[d.Supersedes]
+		return idx, ok
+	}
+	for i, d := range ds {
+		if d.Supersedes == "" || (d.Status != "confirmed" && d.Status != "superseded") {
+			continue
+		}
+		priorIdx, ok := byID[d.Supersedes]
+		if !ok || priorIdx == i || (ds[priorIdx].Status != "confirmed" && ds[priorIdx].Status != "superseded") {
+			return errors.New("invalid supersession")
+		}
+	}
+	// Reject supersession cycles (e.g., A -> B -> A) so every active
+	// replacement chain terminates cleanly.
+	state := make([]uint8, len(ds)) // 0=unvisited, 1=visiting, 2=visited
+	for i := range ds {
+		if state[i] != 0 {
+			continue
+		}
+		var path []int
+		cur := i
+		for {
+			next, ok := activeEdge(ds[cur])
+			if !ok {
+				break
+			}
+			if state[cur] == 2 {
+				break
+			}
+			state[cur] = 1
+			path = append(path, cur)
+			if state[next] == 1 {
+				return errors.New("invalid supersession")
+			}
+			if state[next] == 2 {
+				break
+			}
+			cur = next
+		}
+		for _, idx := range path {
+			state[idx] = 2
+		}
 	}
 	for _, d := range ds {
 		if d.Supersedes == "" || (d.Status != "confirmed" && d.Status != "superseded") {
 			continue
 		}
-		prior := find(d.Supersedes)
-		if prior == nil || prior.ID == d.ID || (prior.Status != "confirmed" && prior.Status != "superseded") {
-			return errors.New("invalid supersession")
-		}
-		prior.Status = "superseded"
+		ds[byID[d.Supersedes]].Status = "superseded"
 	}
 	return nil
 }

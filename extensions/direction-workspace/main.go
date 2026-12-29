@@ -109,10 +109,10 @@ func (s store) run(args []string, in io.Reader) (any, error) {
 		return s.load(id)
 	}
 	var result any = "saved"
-	err := s.update(id, op == "create", func(w *workspace) error {
+	err := s.updateChecked(id, op == "create", func(w *workspace, existed bool) error {
 		switch op {
 		case "create":
-			if w.Title != "" {
+			if existed {
 				return errors.New("workspace exists")
 			}
 			var r struct {

@@ -23,6 +23,10 @@ import { RunLine, RunMark } from "./RunLine";
 import { lazyPage } from "../../lib/lazy-page";
 import { t } from "../../i18n";
 import { CronScheduleFields } from "./CronScheduleFields";
+import {
+  draftFenceStamp, draftReadTicket, draftScopeKey, draftWriteTicket, nextDraftRevision, productionDraftFencePolicy,
+  type DraftFencePolicy, type DraftFenceTicket, type DraftLockState, type DraftWriteKind, type DraftWriteTicket,
+} from "./task-editor-draft-fencing";
 
 export { RunLine, RunMark };
 
@@ -46,6 +50,7 @@ export function TaskEditor({
   readOptions,
   manager,
   isCurrent,
+  fencePolicy = productionDraftFencePolicy,
   onClose,
   onSaved,
   onDeleted,
@@ -57,6 +62,7 @@ export function TaskEditor({
   readOptions?: NonNullable<Parameters<typeof api>[1]>;
   manager?: string;
   isCurrent?: () => boolean;
+  fencePolicy?: DraftFencePolicy;
   onClose: () => void;
   onSaved: (t: Task) => void;
   onDeleted: (t: Task) => void;
@@ -65,19 +71,26 @@ export function TaskEditor({
   const targetManager = manager ?? shownManager();
   const mountedRef = useRef(true);
   const epochRef = useRef(0);
-  const busyRef = useRef(false);
+  const lockRef = useRef<DraftLockState | null>(null);
+  const tokenRef = useRef(0);
+  const draftRevisionRef = useRef(0);
   const ungrantingRef = useRef(false);
   const isCurrentRef = useRef(isCurrent);
   isCurrentRef.current = isCurrent;
-  const scopeKey = `${targetManager}\0${task.id}`;
+  const scopeKey = draftScopeKey(targetManager, task.id);
+  const scopeRef = useRef(scopeKey);
+  if (scopeRef.current !== scopeKey) {
+    scopeRef.current = scopeKey;
+    epochRef.current += 1;
+    draftRevisionRef.current = 0;
+    lockRef.current = null;
+  }
   const prevScopeRef = useRef(scopeKey);
-  const stillCurrent = (epoch = epochRef.current) =>
-    mountedRef.current && epochRef.current === epoch && (isCurrentRef.current?.() ?? true);
-  const creating = !task.id;
   const [draft, setDraft] = useState<Task>(task);
-  const [saved, setSaved] = useState<Task | null>(creating ? null : task);
+  const [saved, setSaved] = useState<Task | null>(task.id ? task : null);
+  const creating = !saved;
   const [pushTouched, setPushTouched] = useState(false);
-  const [busy, setBusy] = useState<"" | "save" | "run" | "delete" | "fresh">("");
+  const [busy, setBusy] = useState<"" | DraftWriteKind>("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [askBypass, setAskBypass] = useState(false);
   const [readRuns, setRuns] = useState<Run[]>([]);
@@ -97,22 +110,52 @@ export function TaskEditor({
   /** "Cron" shows when the hub runs cron tasks (task_cron), or the task already is one. */
   const hasCron = useStore((s) => hubHas(s.features, TASK_CRON_FEATURE)) || task.repeat === "cron";
 
+  const fenceStamp = () => draftFenceStamp({
+    mounted: mountedRef.current,
+    generation: epochRef.current,
+    scope: scopeRef.current,
+    current: isCurrentRef.current?.() ?? true,
+  });
+  const accepts = (ticket: DraftFenceTicket) => fencePolicy.accepts(ticket, fenceStamp());
+  const stillSame = (ticket: DraftFenceTicket) => fencePolicy.accepts(ticket, draftFenceStamp({
+    mounted: mountedRef.current,
+    generation: epochRef.current,
+    scope: scopeRef.current,
+    current: true,
+  }));
+  const beginWrite = (kind: DraftWriteKind): DraftWriteTicket | null => {
+    const ticket = draftWriteTicket({
+      token: tokenRef.current + 1,
+      kind,
+      generation: epochRef.current,
+      scope: scopeRef.current,
+      submittedRevision: draftRevisionRef.current,
+    });
+    if (!fencePolicy.tryAcquire(lockRef, ticket)) return null;
+    tokenRef.current = ticket.token;
+    return ticket;
+  };
+  const finishWrite = (ticket: DraftWriteTicket) => {
+    fencePolicy.release(lockRef, ticket);
+    if (stillSame(ticket)) setBusy("");
+  };
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       epochRef.current += 1;
-      busyRef.current = false;
+      lockRef.current = null;
       ungrantingRef.current = false;
     };
   }, []);
 
   useEffect(() => {
     if (history || !saved?.id) return;
-    const epoch = epochRef.current;
+    const ticket = draftReadTicket(epochRef.current, scopeRef.current);
     let live = true;
     api<RunHistory>(`/assistant/runs?ref=${enc(saved.id)}`, reqOpts)
-      .then((r) => live && stillCurrent(epoch) && setRuns(historyRuns(r)))
+      .then((r) => live && accepts(ticket) && setRuns(historyRuns(r)))
       .catch(() => {});
     return () => {
       live = false;
@@ -128,6 +171,7 @@ export function TaskEditor({
    *  Add is enough (a blank one opened in red before anything was typed). */
   const [edited, setEdited] = useState(false);
   const edit = (next: (d: Task) => Task) => {
+    draftRevisionRef.current = nextDraftRevision(draftRevisionRef.current);
     setEdited(true);
     setDraft(next);
   };
@@ -138,7 +182,7 @@ export function TaskEditor({
   const zone = useStore((s) => s.assistant?.timezone);
 
   /** Saves what changed (adds a new one); returns the task as the hub has it, null when it didn't. */
-  const persist = async (epoch: number): Promise<Task | null> => {
+  const persist = async (ticket: DraftFenceTicket): Promise<Task | null> => {
     if (saved && !changed) return saved;
     if (problem) {
       toast(problem, "error");
@@ -148,7 +192,7 @@ export function TaskEditor({
     const r = saved
       ? await api<{ task: Task }>(`/assistant/tasks/${enc(saved.id)}`, { ...reqOpts, method: "PUT", json: body })
       : await api<{ task: Task }>("/assistant/tasks", { ...reqOpts, method: "POST", json: body });
-    if (!stillCurrent(epoch)) return null;
+    if (!accepts(ticket)) return null;
     setSaved(r.task);
     // A failed Run now keeps this draft. Reconcile canonical pins without replacing edits made during the save.
     setDraft((current) => {
@@ -167,71 +211,72 @@ export function TaskEditor({
   };
 
   const save = async () => {
-    if (busyRef.current) return;
-    const epoch = epochRef.current;
-    busyRef.current = true;
+    const ticket = beginWrite("save");
+    if (!ticket) return;
     setBusy("save");
+    const wasCreating = creating;
     try {
-      if (await persist(epoch)) {
-        if (!stillCurrent(epoch)) return;
-        toast(creating ? t("assistant-taskeditor.added", { title: taskTitle(draft) }) : t("assistant-taskeditor.saved"), "ok");
-        onClose();
+      const task = await persist(ticket);
+      if (!task || !accepts(ticket)) return;
+      if (!fencePolicy.isClean(ticket, draftRevisionRef.current)) {
+        toast(t("assistant-taskeditor.saved_newer_edits"), "ok");
+        return;
       }
+      toast(wasCreating ? t("assistant-taskeditor.added", { title: taskTitle(draft) }) : t("assistant-taskeditor.saved"), "ok");
+      onClose();
     } catch (e) {
-      if (stillCurrent(epoch)) toast(errorText(e), "error");
+      if (accepts(ticket)) toast(errorText(e), "error");
     } finally {
-      if (mountedRef.current && epochRef.current === epoch) {
-        busyRef.current = false;
-        setBusy("");
-      }
+      finishWrite(ticket);
     }
   };
 
   const runNow = async () => {
-    if (busyRef.current) return;
-    const epoch = epochRef.current;
-    busyRef.current = true;
+    const ticket = beginWrite("run");
+    if (!ticket) return;
     setBusy("run");
     try {
-      const task = await persist(epoch);
-      if (!task || !stillCurrent(epoch)) return;
+      const task = await persist(ticket);
+      if (!task || !accepts(ticket)) return;
+      if (!fencePolicy.isClean(ticket, draftRevisionRef.current)) {
+        toast(t("assistant-taskeditor.run_draft_changed"), "error");
+        return;
+      }
       const r = await api<{ session_id: string; machine_id: string }>(`/assistant/tasks/${enc(task.id)}/run`, { ...reqOpts, method: "POST", json: {} });
-      if (!stillCurrent(epoch)) return;
+      if (!accepts(ticket)) return;
+      if (!fencePolicy.isClean(ticket, draftRevisionRef.current)) {
+        toast(t("assistant-taskeditor.run_started_newer_edits", { title: taskTitle(task) }), "ok");
+        return;
+      }
       toast(t("assistant-taskeditor.run_started", { title: taskTitle(task) }));
       onClose();
       const assistantMachine = getState().assistant?.machine_id;
       const nameMachine = Boolean((r.machine_id && r.machine_id !== assistantMachine) || otherManager(targetManager));
       navigate(conversationPage(r.session_id, r.machine_id, targetManager, undefined, nameMachine));
     } catch (e) {
-      if (stillCurrent(epoch)) {
+      if (accepts(ticket)) {
         toast(e instanceof ApiError && e.status === 409 ? e.message || t("assistant-taskeditor.still_running") : errorText(e), "error");
       }
     } finally {
-      if (mountedRef.current && epochRef.current === epoch) {
-        busyRef.current = false;
-        setBusy("");
-      }
+      finishWrite(ticket);
     }
   };
 
   const startOver = async () => {
-    if (!saved || busyRef.current) return;
-    const epoch = epochRef.current;
-    busyRef.current = true;
+    if (!saved) return;
+    const ticket = beginWrite("fresh");
+    if (!ticket) return;
     setBusy("fresh");
     try {
       const r = await api<{ task: Task }>(`/assistant/tasks/${enc(saved.id)}/fresh`, { ...reqOpts, method: "POST", json: {} });
-      if (!stillCurrent(epoch)) return;
+      if (!accepts(ticket)) return;
       setSaved((s) => (s ? { ...s, run_machine_id: r.task.run_machine_id, run_session_id: r.task.run_session_id, run_launcher: r.task.run_launcher } : s));
       onSaved({ ...saved, ...r.task });
       toast(t("assistant-taskeditor.fresh_next"), "ok");
     } catch (e) {
-      if (stillCurrent(epoch)) toast(errorText(e), "error");
+      if (accepts(ticket)) toast(errorText(e), "error");
     } finally {
-      if (mountedRef.current && epochRef.current === epoch) {
-        busyRef.current = false;
-        setBusy("");
-      }
+      finishWrite(ticket);
     }
   };
 
@@ -240,8 +285,8 @@ export function TaskEditor({
   useEffect(() => {
     if (prevScopeRef.current === scopeKey) return;
     prevScopeRef.current = scopeKey;
-    epochRef.current += 1;
-    busyRef.current = false;
+    lockRef.current = null;
+    draftRevisionRef.current = 0;
     ungrantingRef.current = false;
     setDraft(task);
     setSaved(task.id ? task : null);
@@ -257,19 +302,19 @@ export function TaskEditor({
 
   const removeGrant = async (kind: string) => {
     if (!saved || ungranting || ungrantingRef.current) return;
-    const epoch = epochRef.current;
+    const ticket = draftReadTicket(epochRef.current, scopeRef.current);
     ungrantingRef.current = true;
     setUngranting(kind);
     try {
       const r = await api<{ task: Task }>(`/assistant/tasks/${enc(saved.id)}/start-grant`, { ...reqOpts, method: "DELETE", json: { kind } });
-      if (!stillCurrent(epoch)) return;
+      if (!accepts(ticket)) return;
       // only the grant: what the user is editing stays as it is
       setSaved((s) => (s ? { ...s, start_grant: r.task.start_grant ?? null } : s));
       onSaved(r.task);
     } catch (e) {
-      if (stillCurrent(epoch)) toast(errorText(e), "error");
+      if (accepts(ticket)) toast(errorText(e), "error");
     } finally {
-      if (mountedRef.current && epochRef.current === epoch) {
+      if (stillSame(ticket)) {
         ungrantingRef.current = false;
         setUngranting("");
       }
@@ -277,25 +322,23 @@ export function TaskEditor({
   };
 
   const remove = async () => {
-    if (!saved || busyRef.current) return;
-    const epoch = epochRef.current;
-    busyRef.current = true;
+    if (!saved) return;
+    const ticket = beginWrite("delete");
+    if (!ticket) return;
     setBusy("delete");
     let closed = false;
     try {
       await api(`/assistant/tasks/${enc(saved.id)}`, { ...reqOpts, method: "DELETE" });
-      if (!stillCurrent(epoch)) return;
+      if (!accepts(ticket)) return;
       toast(t("assistant-taskeditor.deleted", { title: taskTitle(saved) }), "ok");
       onDeleted(saved);
       closed = true;
       onClose();
     } catch (e) {
-      if (stillCurrent(epoch)) toast(errorText(e), "error");
+      if (accepts(ticket)) toast(errorText(e), "error");
     } finally {
-      if (!closed && mountedRef.current && epochRef.current === epoch) {
-        busyRef.current = false;
-        setBusy("");
-      }
+      if (closed) fencePolicy.release(lockRef, ticket);
+      else finishWrite(ticket);
     }
   };
 
@@ -310,7 +353,7 @@ export function TaskEditor({
   };
 
   const close = () => {
-    if (!working && !busyRef.current) onClose();
+    if (!working && lockRef.current === null) onClose();
   };
 
   const footer = confirmDelete ? (

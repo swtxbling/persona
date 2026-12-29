@@ -704,3 +704,229 @@ describe("TaskEditor mutation and scope fencing", () => {
     }
   });
 });
+
+describe("TaskEditor draft fencing during save and Run now", () => {
+  const flush = async () => {
+    for (let i = 0; i < 8; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+  };
+
+  const deferred = <T,>() => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const clickSync = (el: HTMLElement) => {
+    el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  };
+
+  const dailyTask = (id = "scheduled", titleText = "Morning brief"): Task => ({
+    ...withRepeat(blankTask(), "daily", new Date(2026, 0, 2, 8)),
+    id,
+    title: titleText,
+    prompt: "Check today's plan",
+    time: "09:00",
+  });
+
+  it("keeps the editor open with the latest edits when Save finishes after newer typing", async () => {
+    const task = dailyTask();
+    const putBodies: Record<string, unknown>[] = [];
+    const putGates: ReturnType<typeof deferred<Response>>[] = [];
+    const onClose = vi.fn();
+    const onSaved = vi.fn();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path.endsWith("/tasks/scheduled") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        putBodies.push(body);
+        if (putBodies.length === 1) {
+          const gate = deferred<Response>();
+          putGates.push(gate);
+          return gate.promise;
+        }
+        return Promise.resolve(json({ task: { ...task, title: body.title } }));
+      }
+      return Promise.resolve(json({ error: "not found" }, 404));
+    }));
+
+    await act(async () => root.render(<><TaskEditor task={task} onClose={onClose} onSaved={onSaved} onDeleted={() => {}} /><Toasts /></>));
+    type(title(), "Submitted title");
+    await act(async () => { clickSync(button(t("common.save"))); });
+    expect(putBodies).toHaveLength(1);
+
+    type(title(), "Still editing");
+    await act(async () => putGates[0]!.resolve(json({ task: { ...task, title: "Submitted title" } })));
+    await flush();
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(title().value).toBe("Still editing");
+    expect(document.body.textContent).toContain(t("assistant-taskeditor.saved_newer_edits"));
+    expect(button(t("common.save")).disabled).toBe(false);
+
+    await act(async () => { clickSync(button(t("common.save"))); });
+    await flush();
+    expect(putBodies).toHaveLength(2);
+    expect(putBodies[1]).toMatchObject({ title: "Still editing" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not run the saved task when the draft changes while Run now is saving", async () => {
+    const task = dailyTask();
+    const putBodies: Record<string, unknown>[] = [];
+    const putGate = deferred<Response>();
+    let runCount = 0;
+    const onClose = vi.fn();
+    const onSaved = vi.fn();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path.endsWith("/tasks/scheduled") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        putBodies.push(body);
+        return putGate.promise;
+      }
+      if (path.endsWith("/tasks/scheduled/run") && init?.method === "POST") {
+        runCount++;
+        return Promise.resolve(json({ session_id: "sess-1", machine_id: "m1" }));
+      }
+      return Promise.resolve(json({ error: "not found" }, 404));
+    }));
+
+    await act(async () => root.render(<><TaskEditor task={task} onClose={onClose} onSaved={onSaved} onDeleted={() => {}} /><Toasts /></>));
+    type(title(), "Submitted title");
+    await act(async () => { clickSync(button(t("assistant-taskeditor.run_now"))); });
+    expect(putBodies).toHaveLength(1);
+
+    type(title(), "Still editing");
+    await act(async () => putGate.resolve(json({ task: { ...task, title: "Submitted title" } })));
+    await flush();
+
+    expect(runCount).toBe(0);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(title().value).toBe("Still editing");
+    expect(document.body.textContent).toContain(t("assistant-taskeditor.run_draft_changed"));
+    expect(document.body.textContent).not.toContain(t("assistant-taskeditor.run_started", { title: "Run title" }));
+  });
+
+  it("keeps the dialog open and does not navigate when the draft changes while /run is pending", async () => {
+    const prevURL = location.pathname + location.search + location.hash;
+    try {
+      const task = dailyTask();
+      const runGate = deferred<Response>();
+      let runCount = 0;
+      const onClose = vi.fn();
+      const onSaved = vi.fn();
+      vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        if (path.endsWith("/tasks/scheduled") && init?.method === "PUT") {
+          const body = JSON.parse(String(init.body));
+          return Promise.resolve(json({ task: { ...task, title: body.title } }));
+        }
+        if (path.endsWith("/tasks/scheduled/run") && init?.method === "POST") {
+          runCount++;
+          return runGate.promise;
+        }
+        return Promise.resolve(json({ error: "not found" }, 404));
+      }));
+
+      await act(async () => root.render(<><TaskEditor task={task} onClose={onClose} onSaved={onSaved} onDeleted={() => {}} /><Toasts /></>));
+      type(title(), "Run title");
+      await act(async () => { clickSync(button(t("assistant-taskeditor.run_now"))); });
+      await flush();
+      expect(runCount).toBe(1);
+
+      type(title(), "Editing during run");
+      await act(async () => runGate.resolve(json({ session_id: "sess-1", machine_id: "m1" })));
+      await flush();
+
+      expect(onClose).not.toHaveBeenCalled();
+      expect(location.pathname + location.search + location.hash).toBe(prevURL);
+      expect(title().value).toBe("Editing during run");
+      expect(document.body.textContent).toContain(t("assistant-taskeditor.run_started_newer_edits", { title: "Run title" }));
+      expect(onSaved).toHaveBeenCalledTimes(1);
+    } finally {
+      window.history.replaceState(null, "", prevURL);
+    }
+  });
+
+  it("keeps a new task open after creating it while edited, then saves later edits with PUT", async () => {
+    const initial = blankTask();
+    const postGate = deferred<Response>();
+    const puts: { path: string; body: Record<string, unknown> }[] = [];
+    let postCount = 0;
+    const onClose = vi.fn();
+    const onSaved = vi.fn();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path.endsWith("/assistant/tasks") && init?.method === "POST") {
+        postCount++;
+        return postGate.promise;
+      }
+      if (path.endsWith("/tasks/created-1") && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        puts.push({ path, body });
+        return Promise.resolve(json({ task: { ...initial, id: "created-1", ...body } }));
+      }
+      return Promise.resolve(json({ error: "not found" }, 404));
+    }));
+
+    await act(async () => root.render(<><TaskEditor task={initial} onClose={onClose} onSaved={onSaved} onDeleted={() => {}} /><Toasts /></>));
+    type(title(), "Created title");
+    type(dialog().querySelector("textarea")!, "Created prompt");
+    await act(async () => { clickSync(button(t("assistant-taskeditor.add"))); });
+    expect(postCount).toBe(1);
+
+    type(title(), "Still editing new task");
+    await act(async () => postGate.resolve(json({ task: { ...initial, id: "created-1", title: "Created title", prompt: "Created prompt" } })));
+    await flush();
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(title().value).toBe("Still editing new task");
+    expect(document.body.textContent).toContain(t("assistant-taskeditor.saved_newer_edits"));
+    expect(button(t("assistant-taskeditor.add"))).toBeUndefined();
+    const save = button(t("common.save"));
+    expect(save.disabled).toBe(false);
+
+    await act(async () => { clickSync(save); });
+    await flush();
+    expect(puts).toHaveLength(1);
+    expect(puts[0]!.path.endsWith("/tasks/created-1")).toBe(true);
+    expect(puts[0]!.body).toMatchObject({ title: "Still editing new task" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases the write lock after a failed Save so the next Save can run", async () => {
+    const task = dailyTask();
+    let putCount = 0;
+    const onClose = vi.fn();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path.endsWith("/tasks/scheduled") && init?.method === "PUT") {
+        putCount++;
+        if (putCount === 1) return Promise.reject(new Error("network down"));
+        return Promise.resolve(json({ task: { ...task, title: "Retry title" } }));
+      }
+      return Promise.resolve(json({ error: "not found" }, 404));
+    }));
+
+    await act(async () => root.render(<><TaskEditor task={task} onClose={onClose} onSaved={() => {}} onDeleted={() => {}} /><Toasts /></>));
+    type(title(), "Retry title");
+    await act(async () => { clickSync(button(t("common.save"))); });
+    await flush();
+    expect(putCount).toBe(1);
+    expect(document.body.textContent).toContain("network down");
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => { clickSync(button(t("common.save"))); });
+    await flush();
+    expect(putCount).toBe(2);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});

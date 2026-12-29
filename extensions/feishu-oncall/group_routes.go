@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -118,51 +120,154 @@ func (b *feishuBot) notifyAlert(ctx context.Context, chat, incident string, now 
 	return err
 }
 
-const maxAlertHistoryPages = 20
+const (
+	maxAlertHistoryPages         = 20
+	maxAlertHistoryWindowPages   = 200
+	maxAlertHistoryCursorTokens  = 256
+	maxAlertHistoryCursorRetries = 3
+)
+
+type alertPollState struct {
+	since           int64
+	windowStart     int64
+	windowEnd       int64
+	pageToken       string
+	seenTokens      map[string]struct{}
+	windowPages     int
+	observedHorizon int64
+	cursorFailures  int
+}
+
+func (st *alertPollState) resetCursor() {
+	st.windowStart = 0
+	st.windowEnd = 0
+	st.pageToken = ""
+	st.seenTokens = nil
+	st.windowPages = 0
+	st.observedHorizon = 0
+	st.cursorFailures = 0
+}
+
+func (st *alertPollState) fallbackSince(chunkMaxItemSec int64) int64 {
+	next := st.since
+	if st.observedHorizon > next {
+		next = st.observedHorizon
+	}
+	if chunkMaxItemSec > next {
+		next = chunkMaxItemSec
+	}
+	if st.windowEnd > 0 && next > st.windowEnd {
+		next = st.windowEnd
+	}
+	return next
+}
 
 // Some apps only expose bot cards through chat history. Use the same bot
 // identity, trust checks and message IDs as the live subscription.
 func (b *feishuBot) pollAlerts(ctx context.Context, chat string, start, end int64) error {
-	_, _, err := b.pollAlertsWindow(ctx, chat, start, end)
+	st := &alertPollState{since: start}
+	_, err := b.pollAlertsState(ctx, chat, st, end)
 	return err
 }
 
-// pollAlertsWindow fetches up to maxAlertHistoryPages pages in [start, end]
-// ordered ascending by create_time and returns the next checkpoint to resume from.
-// When a large backlog exceeds the per-tick page cap, it advances nextStart from
-// observed item timestamps and evaluates pendingAlerts up to the ingested horizon
-// so recovery drains across ticks instead of stalling indefinitely.
-func (b *feishuBot) pollAlertsWindow(ctx context.Context, chat string, start, end int64) (int64, bool, error) {
-	params := map[string]string{"container_id_type": "chat", "container_id": chat, "sort_type": "ByCreateTimeAsc",
-		"page_size": "50", "start_time": strconv.FormatInt(start, 10), "end_time": strconv.FormatInt(end, 10)}
-	seenTokens := map[string]bool{}
-	var maxItemSec int64
+// pollAlertsState fetches up to maxAlertHistoryPages pages for chat, resuming
+// an unfinished fixed [windowStart, windowEnd] cursor when present instead of
+// skipping unfinished boundary seconds. Pending alerts are evaluated up to the
+// observed message timestamp horizon on each tick; once a window finishes, the
+// cursor clears and st.since advances to max(0, qEnd-5).
+func (b *feishuBot) pollAlertsState(ctx context.Context, chat string, st *alertPollState, now int64) (bool, error) {
+	if st == nil {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if b.isChatBlocked(chat) || len(b.alertGroups[chat]) == 0 {
+		st.resetCursor()
+		next := now - 5
+		if next < 0 {
+			next = 0
+		}
+		st.since = next
+		return false, nil
+	}
+	resuming := st.pageToken != ""
+	qStart, qEnd := st.since, now
+	if qEnd < qStart {
+		qEnd = qStart
+	}
+	windowPages := 0
+	horizon := int64(0)
+	seen := map[string]struct{}{}
+	params := map[string]string{
+		"container_id_type": "chat",
+		"container_id":      chat,
+		"sort_type":         "ByCreateTimeAsc",
+		"page_size":         "50",
+	}
+	if resuming {
+		qStart = st.windowStart
+		qEnd = st.windowEnd
+		windowPages = st.windowPages
+		horizon = st.observedHorizon
+		seen = maps.Clone(st.seenTokens)
+		if seen == nil {
+			seen = map[string]struct{}{}
+		}
+		params["page_token"] = st.pageToken
+	}
+	params["start_time"] = strconv.FormatInt(qStart, 10)
+	params["end_time"] = strconv.FormatInt(qEnd, 10)
+
+	handleError := func(err error, chunkMaxItemSec int64, permanent bool) (bool, error) {
+		if !resuming || errors.Is(err, context.Canceled) {
+			return false, err
+		}
+		if permanent || errors.Is(err, errLarkRejected) {
+			st.since = st.fallbackSince(chunkMaxItemSec)
+			st.resetCursor()
+			return false, err
+		}
+		st.cursorFailures++
+		if st.cursorFailures >= maxAlertHistoryCursorRetries {
+			st.since = st.fallbackSince(chunkMaxItemSec)
+			st.resetCursor()
+		}
+		return false, err
+	}
+
+	var chunkMaxItemSec int64
+	var nextToken string
 	truncated := false
+	pagesFetched := 0
 	for pageNum := 0; ; pageNum++ {
 		if err := ctx.Err(); err != nil {
-			return start, false, err
+			return false, err
 		}
 		if b.isChatBlocked(chat) || len(b.alertGroups[chat]) == 0 {
-			next := end - 5
+			st.resetCursor()
+			next := now - 5
 			if next < 0 {
 				next = 0
 			}
-			return next, false, nil
+			st.since = next
+			return false, nil
 		}
 		page, err := b.larkAPI(ctx, "GET", "/open-apis/im/v1/messages", params, nil)
 		if err != nil {
-			return start, false, err
+			return handleError(err, chunkMaxItemSec, false)
 		}
 		items, ok := page["items"].([]any)
 		if !ok {
-			return start, false, fmt.Errorf("missing group history")
+			return handleError(fmt.Errorf("missing group history"), chunkMaxItemSec, true)
 		}
+		pagesFetched++
 		for _, item := range items {
 			m, _ := item.(map[string]any)
 			ms, _ := strconv.ParseInt(strField(m, "create_time"), 10, 64)
 			if ms > 0 {
-				if sec := ms / 1000; sec > maxItemSec {
-					maxItemSec = sec
+				if sec := ms / 1000; sec > chunkMaxItemSec {
+					chunkMaxItemSec = sec
 				}
 			}
 			if !b.trustedHistoryCard(chat, m) {
@@ -170,76 +275,100 @@ func (b *feishuBot) pollAlertsWindow(ctx context.Context, chat string, start, en
 			}
 			body, _ := m["body"].(map[string]any)
 			if _, err := b.store.recordAlert(chat, strField(m, "message_id"), strField(body, "content"), ms, ""); err != nil {
-				return start, false, err
+				return false, err
 			}
 		}
 		if page["has_more"] != true {
 			break
 		}
 		token := strField(page, "page_token")
-		if token == "" || seenTokens[token] {
-			return start, false, fmt.Errorf("invalid group history cursor")
+		if token == "" {
+			return handleError(fmt.Errorf("invalid group history cursor"), chunkMaxItemSec, true)
+		}
+		if _, dup := seen[token]; dup {
+			return handleError(fmt.Errorf("invalid group history cursor"), chunkMaxItemSec, true)
 		}
 		if pageNum+1 >= maxAlertHistoryPages {
-			if maxItemSec <= 0 {
-				return start, false, fmt.Errorf("group history exceeded maximum page limit")
+			if chunkMaxItemSec <= 0 {
+				return handleError(fmt.Errorf("group history exceeded maximum page limit"), 0, true)
 			}
+			seen[token] = struct{}{}
+			nextToken = token
 			truncated = true
 			break
 		}
-		seenTokens[token] = true
+		seen[token] = struct{}{}
 		params["page_token"] = token
 	}
-	evalEnd := end
-	nextStart := end - 5
-	if nextStart < 0 {
-		nextStart = 0
+
+	effectiveHorizon := horizon
+	if chunkMaxItemSec > effectiveHorizon {
+		effectiveHorizon = chunkMaxItemSec
 	}
+	if effectiveHorizon > qEnd {
+		effectiveHorizon = qEnd
+	}
+	evalEnd := qEnd
 	if truncated {
-		if maxItemSec > end {
-			maxItemSec = end
-		}
-		if maxItemSec > start {
-			nextStart = maxItemSec
-			evalEnd = maxItemSec
-		} else {
-			evalEnd = start
-			if start < end {
-				nextStart = start + 1
-			} else {
-				nextStart = end
-			}
+		evalEnd = effectiveHorizon
+		if evalEnd < qStart {
+			evalEnd = qStart
 		}
 	}
 	// Process recoveries from all fetched pages before escalating, even on a quiet tick.
 	ids, err := b.store.pendingAlerts(chat, b.createdAt.Unix()*1000)
 	if err != nil {
-		return start, false, err
+		return false, err
 	}
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
-			return start, false, err
+			return false, err
 		}
 		if err := b.notifyAlert(ctx, chat, id, evalEnd*1000); err != nil {
-			return start, false, err
+			return false, err
 		}
 	}
-	return nextStart, truncated, nil
+	if !truncated {
+		next := qEnd - 5
+		if next < 0 {
+			next = 0
+		}
+		st.resetCursor()
+		st.since = next
+		return false, nil
+	}
+	totalPages := windowPages + pagesFetched
+	if totalPages >= maxAlertHistoryWindowPages || len(seen) >= maxAlertHistoryCursorTokens {
+		if effectiveHorizon > qStart {
+			st.resetCursor()
+			st.since = effectiveHorizon
+			return true, nil
+		}
+		st.resetCursor()
+		return false, fmt.Errorf("group history exceeded maximum page limit")
+	}
+	st.windowStart = qStart
+	st.windowEnd = qEnd
+	st.pageToken = nextToken
+	st.seenTokens = seen
+	st.windowPages = totalPages
+	st.observedHorizon = effectiveHorizon
+	st.cursorFailures = 0
+	return true, nil
 }
 
-func (b *feishuBot) pollAlertGroupsTick(ctx context.Context, since map[string]int64, now int64) {
-	for chat, start := range since {
+func (b *feishuBot) pollAlertGroupsTick(ctx context.Context, states map[string]*alertPollState, now int64) {
+	for chat, st := range states {
 		if ctx.Err() != nil {
 			return
 		}
-		nextStart, truncated, err := b.pollAlertsWindow(ctx, chat, start, now)
+		truncated, err := b.pollAlertsState(ctx, chat, st, now)
 		if err != nil {
 			log.Printf("[feishu-oncall] alert history unavailable (%T), check bot membership and read permission", err)
 			continue
 		}
-		since[chat] = nextStart
 		if truncated {
-			log.Printf("[feishu-oncall] alert history reached page cap; advancing checkpoint to continue backlog recovery")
+			log.Printf("[feishu-oncall] alert history reached page cap; preserving continuation cursor to drain backlog")
 		}
 	}
 }
@@ -257,9 +386,9 @@ func (b *feishuBot) watchGroups(ctx context.Context, stop <-chan struct{}) {
 	_, incidents, _ := b.cfg.groupRoutes()
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
-	since := make(map[string]int64)
+	states := make(map[string]*alertPollState, len(b.alertGroups))
 	for chat := range b.alertGroups {
-		since[chat] = b.createdAt.Unix()
+		states[chat] = &alertPollState{since: b.createdAt.Unix()}
 	}
 	for {
 		// Config may be saved after invitation, or before the source card arrives.
@@ -283,7 +412,7 @@ func (b *feishuBot) watchGroups(ctx context.Context, stop <-chan struct{}) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			b.pollAlertGroupsTick(ctx, since, now.Unix())
+			b.pollAlertGroupsTick(ctx, states, now.Unix())
 		}
 	}
 }

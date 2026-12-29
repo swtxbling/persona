@@ -1123,26 +1123,28 @@ func TestPollAlertsBacklogAdvancesCheckpointAndEscalates(t *testing.T) {
 		return resp, nil
 	}
 
-	since := map[string]int64{"oc_demo": baseSec}
+	states := map[string]*alertPollState{"oc_demo": {since: baseSec}}
 
-	// Tick 1 at baseSec+900 (> 10min after evt-warn): must cap at 20 pages, advance since["oc_demo"],
-	// escalate evt-early immediately, and NOT prematurely escalate evt-warn.
-	b.pollAlertGroupsTick(context.Background(), since, baseSec+900)
+	// Tick 1 at baseSec+900 (> 10min after evt-warn): must cap at 20 pages, preserve the fixed-window
+	// continuation cursor, escalate evt-early immediately, and NOT prematurely escalate evt-warn.
+	b.pollAlertGroupsTick(context.Background(), states, baseSec+900)
 	if apiCalls.Load() != maxAlertHistoryPages {
 		t.Fatalf("tick 1 calls = %d, want %d", apiCalls.Load(), maxAlertHistoryPages)
 	}
-	if since["oc_demo"] <= baseSec || since["oc_demo"] >= baseSec+900 {
-		t.Fatalf("tick 1 failed to advance checkpoint safely: got %d (base=%d)", since["oc_demo"], baseSec)
+	st := states["oc_demo"]
+	if st.pageToken != "off_1000" || st.windowStart != baseSec || st.windowEnd != baseSec+900 || st.since != baseSec {
+		t.Fatalf("tick 1 cursor state = %+v, want pageToken=off_1000 window=[%d,%d] since=%d", st, baseSec, baseSec+900, baseSec)
 	}
 	if len(ev.events) != 1 || !strings.Contains(ev.events[0].Body, "evt-early") {
 		t.Fatalf("tick 1 events = %+v, want only evt-early", ev.events)
 	}
 
-	// Tick 2 at baseSec+960: resumes from advanced checkpoint, ingests pages 20..24 (including evt-warn recovery
-	// and evt-late), escalates evt-late, keeps evt-warn unnotified, and advances checkpoint to now-5.
-	b.pollAlertGroupsTick(context.Background(), since, baseSec+960)
-	if since["oc_demo"] != baseSec+960-5 {
-		t.Fatalf("tick 2 checkpoint = %d, want %d", since["oc_demo"], baseSec+960-5)
+	// Tick 2 at baseSec+960: resumes fixed window [baseSec, baseSec+900] from pageToken=off_1000,
+	// ingests pages 20..24 (including evt-warn recovery and evt-late), escalates evt-late, keeps evt-warn
+	// unnotified, clears cursor, and advances since to windowEnd-5 (preserving [baseSec+900, baseSec+960]).
+	b.pollAlertGroupsTick(context.Background(), states, baseSec+960)
+	if st.pageToken != "" || st.since != baseSec+900-5 {
+		t.Fatalf("tick 2 state = %+v, want empty pageToken and since=%d", st, baseSec+900-5)
 	}
 	if len(ev.events) != 2 || !strings.Contains(ev.events[1].Body, "evt-late") {
 		t.Fatalf("tick 2 events = %+v, want [evt-early, evt-late]", ev.events)
@@ -1152,44 +1154,333 @@ func TestPollAlertsBacklogAdvancesCheckpointAndEscalates(t *testing.T) {
 		t.Fatalf("evt-warn should be recovered and unnotified, got %+v err=%v", warnTopic, err)
 	}
 
-	// Single-second burst (>1,000 messages all in second start): checkpoint must still strictly advance
-	// to start+1 when start < end so watchGroups never stalls on a congested second.
-	burstBot := monitoringBot(t)
-	burstBot.createdAt = time.Unix(baseSec, 0)
-	burstBot.customLarkAPI = func(_ context.Context, _, _ string, params map[string]string, _ map[string]any) (map[string]any, error) {
-		n := 0
-		if tok := params["page_token"]; tok != "" {
-			n, _ = strconv.Atoi(strings.TrimPrefix(tok, "p_"))
-		}
-		return map[string]any{
-			"items": []any{map[string]any{
-				"message_id":  fmt.Sprintf("om_burst_%d", n),
-				"chat_id":     "oc_demo",
-				"msg_type":    "text",
-				"create_time": strconv.FormatInt(baseSec*1000+int64(n), 10),
-			}},
-			"has_more":   true,
-			"page_token": fmt.Sprintf("p_%d", n+1),
-		}, nil
-	}
-	nextStart, truncated, err := burstBot.pollAlertsWindow(context.Background(), "oc_demo", baseSec, baseSec+60)
-	if err != nil || !truncated || nextStart != baseSec+1 {
-		t.Fatalf("same-second burst: nextStart=%d truncated=%v err=%v, want %d/true/nil", nextStart, truncated, err, baseSec+1)
+	// Tick 3 at baseSec+1020: advances cleanly to now-5 on the next window.
+	b.pollAlertGroupsTick(context.Background(), states, baseSec+1020)
+	if st.pageToken != "" || st.since != baseSec+1020-5 {
+		t.Fatalf("tick 3 state = %+v, want empty pageToken and since=%d", st, baseSec+1020-5)
 	}
 }
 
-// TestAlertHistoryBacklogStateMachine20Seeds verifies multi-tick history polling,
-// backlog truncation checkpoint progression, and cursor error handling against a
-// deterministic reference model across 20 seeds with anti-vacuity coverage (REVIEW.md:56-60).
+func TestPollAlertsSameSecondBurstPreservesLateAlertAndRecovery(t *testing.T) {
+	b := monitoringBot(t)
+	b.cfg.AlertPriorityAuto = true
+	b.cfg.WarningDuration = 10
+	b.cfg.WarningCount = 0
+	const baseSec int64 = 1_700_000_000
+	b.createdAt = time.Unix(baseSec, 0)
+	ev := b.sender.(*fakeEventSender)
+
+	// 25 pages (1,250 messages) all sharing the exact same second baseSec, plus a post-window P1 alert at baseSec+920.
+	// Page 1 contains WARNING evt-ss-warn; Page 25 contains both its recovery card and a new P1 alert evt-ss-p1.
+	const burstMsgs = 25 * 50
+	allItems := make([]map[string]any, 0, burstMsgs+1)
+	for i := range burstMsgs {
+		var item map[string]any
+		switch i {
+		case 10:
+			item = historyCard("om_ss_warn", `{"incident_id":"evt-ss-warn","severity":"WARNING","title":"瞬时抖动"}`)
+		case burstMsgs - 2:
+			item = historyCard("om_ss_rec", `{"incident_id":"evt-ss-warn","status":"recovered","title":"已恢复"}`)
+		case burstMsgs - 1:
+			item = historyCard("om_ss_p1", `{"incident_id":"evt-ss-p1","severity":"P1","title":"第25页告警"}`)
+		default:
+			item = map[string]any{"message_id": fmt.Sprintf("om_ss_%d", i), "chat_id": "oc_demo", "msg_type": "text"}
+		}
+		item["create_time"] = strconv.FormatInt(baseSec*1000+int64(i%1000), 10)
+		allItems = append(allItems, item)
+	}
+	postWindow := historyCard("om_ss_post", `{"incident_id":"evt-ss-post","severity":"P1","title":"窗口后新告警"}`)
+	postWindow["create_time"] = strconv.FormatInt((baseSec+920)*1000, 10)
+	allItems = append(allItems, postWindow)
+
+	var calls atomic.Int32
+	b.customLarkAPI = func(_ context.Context, _, _ string, params map[string]string, _ map[string]any) (map[string]any, error) {
+		calls.Add(1)
+		startSec, _ := strconv.ParseInt(params["start_time"], 10, 64)
+		endSec, _ := strconv.ParseInt(params["end_time"], 10, 64)
+		var matched []any
+		for _, item := range allItems {
+			ms, _ := strconv.ParseInt(strField(item, "create_time"), 10, 64)
+			sec := ms / 1000
+			if sec >= startSec && sec <= endSec {
+				matched = append(matched, item)
+			}
+		}
+		offset := 0
+		if tok := params["page_token"]; tok != "" {
+			offset, _ = strconv.Atoi(strings.TrimPrefix(tok, "off_"))
+		}
+		endIdx := offset + 50
+		hasMore := endIdx < len(matched)
+		if !hasMore {
+			endIdx = len(matched)
+		}
+		resp := map[string]any{"items": matched[offset:endIdx], "has_more": hasMore}
+		if hasMore {
+			resp["page_token"] = fmt.Sprintf("off_%d", endIdx)
+		}
+		return resp, nil
+	}
+
+	states := map[string]*alertPollState{"oc_demo": {since: baseSec}}
+
+	// Tick 1 at baseSec+900: stops at 20 pages, keeps cursor for unfinished second baseSec (must NOT skip to baseSec+1),
+	// and does NOT falsely escalate evt-ss-warn because evalEnd=baseSec.
+	b.pollAlertGroupsTick(context.Background(), states, baseSec+900)
+	st := states["oc_demo"]
+	if calls.Load() != maxAlertHistoryPages || st.since != baseSec || st.pageToken != "off_1000" {
+		t.Fatalf("tick 1: calls=%d state=%+v", calls.Load(), st)
+	}
+	if len(ev.events) != 0 {
+		t.Fatalf("tick 1 prematurely escalated warning before reading page 25: %+v", ev.events)
+	}
+
+	// Tick 2 at baseSec+960: resumes from off_1000 on fixed window [baseSec, baseSec+900], ingests pages 20..24,
+	// recovers evt-ss-warn (zero false alert), escalates page-25 evt-ss-p1, and advances since to baseSec+900-5.
+	b.pollAlertGroupsTick(context.Background(), states, baseSec+960)
+	if st.pageToken != "" || st.since != baseSec+900-5 {
+		t.Fatalf("tick 2 state = %+v, want cleared cursor and since=%d", st, baseSec+900-5)
+	}
+	if len(ev.events) != 1 || !strings.Contains(ev.events[0].Body, "evt-ss-p1") {
+		t.Fatalf("tick 2 events = %+v, want only page-25 evt-ss-p1", ev.events)
+	}
+	warnTopic, err := b.store.AlertByID("oc_demo", "evt-ss-warn")
+	if err != nil || warnTopic == nil || warnTopic.Status != "recovered" || warnTopic.Notified {
+		t.Fatalf("evt-ss-warn should be recovered and unnotified, got %+v err=%v", warnTopic, err)
+	}
+
+	// Tick 3 at baseSec+1020: fetches [baseSec+895, baseSec+1020] and notifies evt-ss-post without any window gap.
+	b.pollAlertGroupsTick(context.Background(), states, baseSec+1020)
+	if len(ev.events) != 2 || !strings.Contains(ev.events[1].Body, "evt-ss-post") || st.since != baseSec+1020-5 {
+		t.Fatalf("tick 3 missed post-window alert or checkpoint: events=%+v state=%+v", ev.events, st)
+	}
+}
+
+func TestPollAlertsCursorExpiryCycleAndTransientRetry(t *testing.T) {
+	const baseSec int64 = 1_700_050_000
+
+	t.Run("expired_cursor_resets_to_observed_horizon_and_recovers", func(t *testing.T) {
+		b := monitoringBot(t)
+		b.cfg.AlertPriorityAuto = true
+		b.createdAt = time.Unix(baseSec, 0)
+		ev := b.sender.(*fakeEventSender)
+
+		expireNext := false
+		b.customLarkAPI = func(_ context.Context, _, _ string, params map[string]string, _ map[string]any) (map[string]any, error) {
+			if expireNext && params["page_token"] != "" {
+				expireNext = false
+				return map[string]any{"code": float64(230001), "msg": "invalid page_token"}, nil
+			}
+			startSec, _ := strconv.ParseInt(params["start_time"], 10, 64)
+			if startSec == baseSec {
+				n := 0
+				if tok := params["page_token"]; tok != "" {
+					n, _ = strconv.Atoi(strings.TrimPrefix(tok, "p_"))
+				}
+				return map[string]any{
+					"items": []any{map[string]any{
+						"message_id":  fmt.Sprintf("om_exp_%d", n),
+						"chat_id":     "oc_demo",
+						"msg_type":    "text",
+						"create_time": strconv.FormatInt((baseSec+int64(n*10))*1000, 10),
+					}},
+					"has_more":   true,
+					"page_token": fmt.Sprintf("p_%d", n+1),
+				}, nil
+			}
+			card := historyCard("om_exp_recovered", `{"incident_id":"evt-after-expire","severity":"P1","title":"游标失效后恢复"}`)
+			card["create_time"] = strconv.FormatInt((startSec+5)*1000, 10)
+			return map[string]any{"items": []any{card}, "has_more": false}, nil
+		}
+
+		states := map[string]*alertPollState{"oc_demo": {since: baseSec}}
+		b.pollAlertGroupsTick(context.Background(), states, baseSec+600)
+		st := states["oc_demo"]
+		wantHorizon := baseSec + int64((maxAlertHistoryPages-1)*10)
+		if st.pageToken == "" || st.observedHorizon != wantHorizon {
+			t.Fatalf("tick 1 state = %+v, want cursor with horizon %d", st, wantHorizon)
+		}
+
+		// Tick 2 receives errLarkRejected for expired cursor -> resets cursor and falls back to observedHorizon.
+		expireNext = true
+		b.pollAlertGroupsTick(context.Background(), states, baseSec+660)
+		if st.pageToken != "" || st.since != wantHorizon {
+			t.Fatalf("expired cursor did not reset cleanly to observedHorizon: state=%+v want since=%d", st, wantHorizon)
+		}
+
+		// Tick 3 starts fresh from observedHorizon and ingests new alert cleanly.
+		b.pollAlertGroupsTick(context.Background(), states, baseSec+720)
+		if len(ev.events) != 1 || !strings.Contains(ev.events[0].Body, "evt-after-expire") {
+			t.Fatalf("recovery after expired cursor failed: events=%+v", ev.events)
+		}
+	})
+
+	t.Run("transient_error_mid_resume_preserves_cursor_without_polluting_seenTokens", func(t *testing.T) {
+		b := monitoringBot(t)
+		b.cfg.AlertPriorityAuto = true
+		b.createdAt = time.Unix(baseSec, 0)
+		ev := b.sender.(*fakeEventSender)
+
+		failPage21Once := true
+		b.customLarkAPI = func(_ context.Context, _, _ string, params map[string]string, _ map[string]any) (map[string]any, error) {
+			n := 0
+			if tok := params["page_token"]; tok != "" {
+				n, _ = strconv.Atoi(strings.TrimPrefix(tok, "p_"))
+			}
+			if n == maxAlertHistoryPages+1 && failPage21Once {
+				failPage21Once = false
+				return map[string]any{"code": float64(99991400), "msg": "frequency limit"}, nil
+			}
+			if n == maxAlertHistoryPages+2 {
+				card := historyCard("om_mid_p1", `{"incident_id":"evt-mid-resume","severity":"P1","title":"限流后继续拉取"}`)
+				card["create_time"] = strconv.FormatInt(baseSec*1000+999, 10)
+				return map[string]any{"items": []any{card}, "has_more": false}, nil
+			}
+			return map[string]any{
+				"items": []any{map[string]any{
+					"message_id":  fmt.Sprintf("om_mid_%d", n),
+					"chat_id":     "oc_demo",
+					"msg_type":    "text",
+					"create_time": strconv.FormatInt(baseSec*1000+int64(n), 10),
+				}},
+				"has_more":   true,
+				"page_token": fmt.Sprintf("p_%d", n+1),
+			}, nil
+		}
+
+		states := map[string]*alertPollState{"oc_demo": {since: baseSec}}
+		b.pollAlertGroupsTick(context.Background(), states, baseSec+600)
+		st := states["oc_demo"]
+		if st.pageToken != fmt.Sprintf("p_%d", maxAlertHistoryPages) {
+			t.Fatalf("tick 1 pageToken = %q, want p_%d", st.pageToken, maxAlertHistoryPages)
+		}
+
+		// Tick 2 succeeds on page 20 (receives p_21) then hits 99991400 on page 21:
+		// cursor stays at p_20 and p_21 MUST NOT pollute st.seenTokens.
+		b.pollAlertGroupsTick(context.Background(), states, baseSec+660)
+		if st.pageToken != fmt.Sprintf("p_%d", maxAlertHistoryPages) || st.cursorFailures != 1 {
+			t.Fatalf("tick 2 transient error altered cursor unexpectedly: %+v", st)
+		}
+		if _, polluted := st.seenTokens[fmt.Sprintf("p_%d", maxAlertHistoryPages+1)]; polluted {
+			t.Fatalf("mid-resume transient failure polluted st.seenTokens with uncommitted token")
+		}
+
+		// Tick 3 resumes cleanly from p_20 -> p_21 -> p_22 without false cycle error and delivers evt-mid-resume.
+		b.pollAlertGroupsTick(context.Background(), states, baseSec+720)
+		if st.pageToken != "" || len(ev.events) != 1 || !strings.Contains(ev.events[0].Body, "evt-mid-resume") {
+			t.Fatalf("tick 3 failed to recover from transient mid-resume error: state=%+v events=%+v", st, ev.events)
+		}
+	})
+
+	t.Run("cross_tick_cycle_and_retry_exhaustion_and_window_page_cap", func(t *testing.T) {
+		// 1. Cross-tick cursor cycle: tick 2 returns a token already seen in tick 1.
+		b1 := monitoringBot(t)
+		b1.createdAt = time.Unix(baseSec, 0)
+		b1.customLarkAPI = func(_ context.Context, _, _ string, params map[string]string, _ map[string]any) (map[string]any, error) {
+			n := 0
+			if tok := params["page_token"]; tok != "" {
+				n, _ = strconv.Atoi(strings.TrimPrefix(tok, "p_"))
+			}
+			nextTok := fmt.Sprintf("p_%d", n+1)
+			if n == maxAlertHistoryPages {
+				nextTok = "p_3" // cycle back to tick 1 token
+			}
+			return map[string]any{
+				"items": []any{map[string]any{
+					"message_id":  fmt.Sprintf("om_cyc_%d", n),
+					"chat_id":     "oc_demo",
+					"msg_type":    "text",
+					"create_time": strconv.FormatInt((baseSec+int64(n))*1000, 10),
+				}},
+				"has_more":   true,
+				"page_token": nextTok,
+			}, nil
+		}
+		st1 := &alertPollState{since: baseSec}
+		if truncated, err := b1.pollAlertsState(context.Background(), "oc_demo", st1, baseSec+600); err != nil || !truncated {
+			t.Fatalf("cycle tick 1: truncated=%v err=%v", truncated, err)
+		}
+		if _, err := b1.pollAlertsState(context.Background(), "oc_demo", st1, baseSec+660); err == nil || st1.pageToken != "" || st1.since <= baseSec {
+			t.Fatalf("cross-tick cycle must fail closed and reset cursor to observedHorizon: err=%v state=%+v", err, st1)
+		}
+
+		// 2. Repeated transient CLI errors on saved cursor reset cleanly after maxAlertHistoryCursorRetries.
+		b2 := monitoringBot(t)
+		b2.createdAt = time.Unix(baseSec, 0)
+		st2 := &alertPollState{
+			since: baseSec, windowStart: baseSec, windowEnd: baseSec + 600,
+			pageToken: "p_20", seenTokens: map[string]struct{}{"p_20": {}}, observedHorizon: baseSec + 120,
+		}
+		b2.customLarkAPI = func(_ context.Context, _, _ string, _ map[string]string, _ map[string]any) (map[string]any, error) {
+			return nil, errLarkFailed
+		}
+		for attempt := 1; attempt <= maxAlertHistoryCursorRetries; attempt++ {
+			_, err := b2.pollAlertsState(context.Background(), "oc_demo", st2, baseSec+600+int64(attempt*60))
+			if err == nil {
+				t.Fatalf("attempt %d expected errLarkFailed", attempt)
+			}
+			if attempt < maxAlertHistoryCursorRetries && st2.pageToken == "" {
+				t.Fatalf("attempt %d cleared cursor too early: %+v", attempt, st2)
+			}
+		}
+		if st2.pageToken != "" || st2.since != baseSec+120 {
+			t.Fatalf("retry exhaustion did not reset cursor to observedHorizon: %+v", st2)
+		}
+
+		// 3. Single-second endless cursor hitting maxAlertHistoryWindowPages fails closed and bounds seenTokens.
+		b3 := monitoringBot(t)
+		b3.createdAt = time.Unix(baseSec, 0)
+		b3.customLarkAPI = func(_ context.Context, _, _ string, params map[string]string, _ map[string]any) (map[string]any, error) {
+			n := 0
+			if tok := params["page_token"]; tok != "" {
+				n, _ = strconv.Atoi(strings.TrimPrefix(tok, "p_"))
+			}
+			return map[string]any{
+				"items": []any{map[string]any{
+					"message_id":  fmt.Sprintf("om_inf_%d", n),
+					"chat_id":     "oc_demo",
+					"msg_type":    "text",
+					"create_time": strconv.FormatInt(baseSec*1000, 10),
+				}},
+				"has_more":   true,
+				"page_token": fmt.Sprintf("p_%d", n+1),
+			}, nil
+		}
+		st3 := &alertPollState{since: baseSec}
+		maxTicks := maxAlertHistoryWindowPages / maxAlertHistoryPages
+		for tick := 1; tick <= maxTicks; tick++ {
+			_, err := b3.pollAlertsState(context.Background(), "oc_demo", st3, baseSec+600)
+			if tick < maxTicks && err != nil {
+				t.Fatalf("tick %d unexpected err: %v", tick, err)
+			}
+			if len(st3.seenTokens) > maxAlertHistoryCursorTokens {
+				t.Fatalf("tick %d seenTokens exceeded bound: %d", tick, len(st3.seenTokens))
+			}
+			if tick == maxTicks && (err == nil || st3.pageToken != "") {
+				t.Fatalf("tick %d expected window page cap failure and cursor reset, got err=%v state=%+v", tick, err, st3)
+			}
+		}
+	})
+}
+
+// TestAlertHistoryBacklogStateMachine20Seeds verifies multi-tick cursor continuation,
+// same-second burst preservation, expired-cursor fallback, transient mid-resume retry,
+// and cursor cycle protection against a deterministic reference model across 20 seeds
+// with anti-vacuity coverage (REVIEW.md:56-60).
 func TestAlertHistoryBacklogStateMachine20Seeds(t *testing.T) {
 	coverage := map[string]int{
-		"normal_poll":        0,
-		"multi_sec_truncate": 0,
-		"same_sec_truncate":  0,
-		"cursor_cycle_err":   0,
-		"empty_cap_err":      0,
-		"p1_notified":        0,
-		"recovery_kept":      0,
+		"normal_poll":             0,
+		"multi_sec_cursor_save":   0,
+		"same_sec_cursor_save":    0,
+		"cursor_resume_complete":  0,
+		"transient_resume_retry":  0,
+		"expired_cursor_fallback": 0,
+		"cursor_cycle_err":        0,
+		"empty_cap_err":           0,
+		"same_sec_p1_notified":    0,
+		"same_sec_recovery_kept":  0,
+		"multi_sec_p1_notified":   0,
+		"multi_sec_recovery_kept": 0,
 	}
 
 	const pageSize = 50
@@ -1237,7 +1528,8 @@ func TestAlertHistoryBacklogStateMachine20Seeds(t *testing.T) {
 			history = append(history, histMsg{sec: sec, ms: ms, item: item, incident: incident, kind: kind})
 		}
 
-		faultMode := 0 // 0=normal, 1=cycle, 2=empty_cap
+		// faultMode: 0=normal, 1=cycle, 2=empty_cap, 3=transient_resume_rate_limit, 4=expired_cursor_rejected
+		faultMode := 0
 		var pageCalls atomic.Int32
 		b.customLarkAPI = func(_ context.Context, _, _ string, params map[string]string, _ map[string]any) (map[string]any, error) {
 			n := pageCalls.Add(1)
@@ -1250,6 +1542,14 @@ func TestAlertHistoryBacklogStateMachine20Seeds(t *testing.T) {
 				return map[string]any{"items": []any{}, "has_more": true, "page_token": tok}, nil
 			case 2:
 				return map[string]any{"items": []any{}, "has_more": true, "page_token": fmt.Sprintf("empty_%d", n)}, nil
+			case 3:
+				if params["page_token"] != "" {
+					return map[string]any{"code": float64(99991400), "msg": "frequency limit"}, nil
+				}
+			case 4:
+				if params["page_token"] != "" {
+					return map[string]any{"code": float64(230001), "msg": "expired page_token"}, nil
+				}
 			}
 			startSec, _ := strconv.ParseInt(params["start_time"], 10, 64)
 			endSec, _ := strconv.ParseInt(params["end_time"], 10, 64)
@@ -1276,35 +1576,48 @@ func TestAlertHistoryBacklogStateMachine20Seeds(t *testing.T) {
 			return resp, nil
 		}
 
-		since := map[string]int64{"oc_demo": baseSec}
+		st := &alertPollState{since: baseSec}
+		states := map[string]*alertPollState{"oc_demo": st}
 		nowSec := baseSec
-		expectedP1 := map[string]bool{}
-		recoveredWarn := map[string]bool{}
+		expectedSameSecP1 := map[string]bool{}
+		expectedMultiSecP1 := map[string]bool{}
+		recoveredSameSecWarn := map[string]bool{}
+		recoveredMultiSecWarn := map[string]bool{}
 
-		for tick := range 6 {
+		// Run deterministic sequence of scenarios per seed covering fresh polls, same-second bursts,
+		// multi-second backlogs, cursor resume, transient rate limit on resume, expired cursor fallback,
+		// cursor cycles, and empty infinite cursors.
+		scenarios := []int{0, 1, 10, 2, 11, 10, 1, 12, 10, 3, 4}
+		for stepIdx, scenario := range scenarios {
 			nowSec += 60
 			faultMode = 0
-			prevSince := since["oc_demo"]
 			pageCalls.Store(0)
-
-			// Inject deterministic mix of scenarios across seeds & ticks.
-			scenario := (int(seed) + tick) % 5
-			if rng.IntN(4) == 0 && tick > 0 {
-				scenario = rng.IntN(5)
+			if rng.IntN(6) == 0 && scenario == 0 {
+				// Occasionally inject an extra P1 on normal ticks.
+				inc := fmt.Sprintf("p1-extra-%d-%d", seed, stepIdx)
+				appendMsg(nowSec-5, 200, "p1", inc)
+				expectedMultiSecP1[inc] = true
 			}
+
 			switch scenario {
 			case 0: // Normal small tick with a P1 alert.
-				inc := fmt.Sprintf("p1-%d-%d", seed, tick)
+				inc := fmt.Sprintf("p1-norm-%d-%d", seed, stepIdx)
 				appendMsg(nowSec-10, 100, "p1", inc)
-				expectedP1[inc] = true
-			case 1: // >20-page multi-second backlog with a WARNING that recovers after page 20 + late P1.
-				wInc := fmt.Sprintf("warn-%d-%d", seed, tick)
-				pInc := fmt.Sprintf("p1-late-%d-%d", seed, tick)
-				baseSpan := prevSince
-				if nowSec-baseSpan < 30 {
+				expectedMultiSecP1[inc] = true
+				b.pollAlertGroupsTick(context.Background(), states, nowSec)
+				if st.pageToken != "" || st.since != nowSec-5 {
+					t.Fatalf("seed=%d step=%d normal poll state=%+v want since=%d", seed, stepIdx, st, nowSec-5)
+				}
+				coverage["normal_poll"]++
+
+			case 1: // >20-page multi-second backlog (25 pages) with late recovery + late P1.
+				wInc := fmt.Sprintf("warn-ms-%d-%d", seed, stepIdx)
+				pInc := fmt.Sprintf("p1-ms-%d-%d", seed, stepIdx)
+				baseSpan := st.since
+				if nowSec-baseSpan < 60 {
 					nowSec = baseSpan + 60
 				}
-				for i := range maxAlertHistoryPages*pageSize + 120 {
+				for i := range maxAlertHistoryPages*pageSize + 150 {
 					sec := baseSpan + int64(i/40)
 					if sec > nowSec {
 						sec = nowSec
@@ -1312,117 +1625,148 @@ func TestAlertHistoryBacklogStateMachine20Seeds(t *testing.T) {
 					switch i {
 					case 10:
 						appendMsg(sec, int64(i%40), "warn", wInc)
-					case maxAlertHistoryPages*pageSize + 20:
+					case maxAlertHistoryPages*pageSize + 40:
 						appendMsg(sec, int64(i%40), "recover", wInc)
-						recoveredWarn[wInc] = true
-					case maxAlertHistoryPages*pageSize + 60:
+						recoveredMultiSecWarn[wInc] = true
+					case maxAlertHistoryPages*pageSize + 100:
 						appendMsg(sec, int64(i%40), "p1", pInc)
-						expectedP1[pInc] = true
+						expectedMultiSecP1[pInc] = true
 					default:
 						appendMsg(sec, int64(i%40), "chat", "")
 					}
 				}
-			case 2: // >20-page burst all inside second prevSince.
-				burstSec := prevSince
-				for i := range maxAlertHistoryPages*pageSize + 5 {
-					appendMsg(burstSec, int64(i%1000), "chat", "")
+				b.pollAlertGroupsTick(context.Background(), states, nowSec)
+				if st.pageToken == "" || st.windowStart != baseSpan || st.windowEnd != nowSec || pageCalls.Load() != maxAlertHistoryPages {
+					t.Fatalf("seed=%d step=%d multi-sec save state=%+v calls=%d", seed, stepIdx, st, pageCalls.Load())
 				}
-			case 3: // Cyclic cursor fault: checkpoint must stay unchanged.
-				faultMode = 1
-			case 4: // Empty infinite-page fault: checkpoint must stay unchanged.
-				faultMode = 2
-			}
+				coverage["multi_sec_cursor_save"]++
 
-			// Compute expected checkpoint from the same slice of history visible in [prevSince, nowSec].
-			var visible []histMsg
-			if faultMode == 0 {
-				for _, h := range history {
-					if h.sec >= prevSince && h.sec <= nowSec {
-						visible = append(visible, h)
+			case 2: // >20-page same-second burst (25 pages all at st.since) with Page-25 recovery + Page-25 P1.
+				wInc := fmt.Sprintf("warn-ss-%d-%d", seed, stepIdx)
+				pInc := fmt.Sprintf("p1-ss-%d-%d", seed, stepIdx)
+				burstSec := st.since
+				const burstTotal = maxAlertHistoryPages*pageSize + 120
+				for i := range burstTotal {
+					switch i {
+					case 5:
+						appendMsg(burstSec, int64(i%1000), "warn", wInc)
+					case burstTotal - 2:
+						appendMsg(burstSec, int64(i%1000), "recover", wInc)
+						recoveredSameSecWarn[wInc] = true
+					case burstTotal - 1:
+						appendMsg(burstSec, int64(i%1000), "p1", pInc)
+						expectedSameSecP1[pInc] = true
+					default:
+						appendMsg(burstSec, int64(i%1000), "chat", "")
 					}
 				}
-			}
+				b.pollAlertGroupsTick(context.Background(), states, nowSec)
+				if st.pageToken == "" || st.since != burstSec || st.windowStart != burstSec || st.windowEnd != nowSec {
+					t.Fatalf("seed=%d step=%d same-sec save skipped second! state=%+v burstSec=%d", seed, stepIdx, st, burstSec)
+				}
+				coverage["same_sec_cursor_save"]++
 
-			b.pollAlertGroupsTick(context.Background(), since, nowSec)
+			case 10: // Clean resume tick draining saved fixed window to completion.
+				prevEnd := st.windowEnd
+				wasResuming := st.pageToken != ""
+				for guard := 0; guard < 10; guard++ {
+					b.pollAlertGroupsTick(context.Background(), states, nowSec)
+					if st.pageToken == "" {
+						break
+					}
+				}
+				if st.pageToken != "" {
+					t.Fatalf("seed=%d step=%d cursor failed to drain: %+v", seed, stepIdx, st)
+				}
+				if wasResuming {
+					if st.since != prevEnd-5 {
+						t.Fatalf("seed=%d step=%d resume completion since=%d, want %d", seed, stepIdx, st.since, prevEnd-5)
+					}
+					coverage["cursor_resume_complete"]++
+				}
 
-			switch faultMode {
-			case 1:
-				if since["oc_demo"] != prevSince || pageCalls.Load() > 3 {
-					t.Fatalf("seed=%d tick=%d cycle fault: since=%d want %d calls=%d", seed, tick, since["oc_demo"], prevSince, pageCalls.Load())
+			case 11: // Transient 99991400 rate limit while resuming: cursor MUST be preserved.
+				prevTok := st.pageToken
+				faultMode = 3
+				b.pollAlertGroupsTick(context.Background(), states, nowSec)
+				if st.pageToken != prevTok || st.cursorFailures != 1 {
+					t.Fatalf("seed=%d step=%d transient resume did not preserve cursor: %+v want %q", seed, stepIdx, st, prevTok)
+				}
+				coverage["transient_resume_retry"]++
+
+			case 12: // Expired cursor (errLarkRejected) while resuming: cursor MUST reset to observedHorizon.
+				wantFallback := st.fallbackSince(0)
+				faultMode = 4
+				b.pollAlertGroupsTick(context.Background(), states, nowSec)
+				if st.pageToken != "" || st.since != wantFallback {
+					t.Fatalf("seed=%d step=%d expired cursor fallback state=%+v want since=%d", seed, stepIdx, st, wantFallback)
+				}
+				coverage["expired_cursor_fallback"]++
+
+			case 3: // Cyclic cursor fault on fresh window: checkpoint must stay unchanged.
+				prevSince := st.since
+				faultMode = 1
+				b.pollAlertGroupsTick(context.Background(), states, nowSec)
+				if st.since != prevSince || st.pageToken != "" || pageCalls.Load() > 3 {
+					t.Fatalf("seed=%d step=%d cycle fault state=%+v calls=%d", seed, stepIdx, st, pageCalls.Load())
 				}
 				coverage["cursor_cycle_err"]++
-			case 2:
-				if since["oc_demo"] != prevSince || pageCalls.Load() != maxAlertHistoryPages {
-					t.Fatalf("seed=%d tick=%d empty cap fault: since=%d want %d calls=%d", seed, tick, since["oc_demo"], prevSince, pageCalls.Load())
+
+			case 4: // Empty infinite-page fault on fresh window: checkpoint must stay unchanged.
+				prevSince := st.since
+				faultMode = 2
+				b.pollAlertGroupsTick(context.Background(), states, nowSec)
+				if st.since != prevSince || st.pageToken != "" || pageCalls.Load() != maxAlertHistoryPages {
+					t.Fatalf("seed=%d step=%d empty cap fault state=%+v calls=%d", seed, stepIdx, st, pageCalls.Load())
 				}
 				coverage["empty_cap_err"]++
-			default:
-				if pageCalls.Load() > maxAlertHistoryPages {
-					t.Fatalf("seed=%d tick=%d exceeded maxAlertHistoryPages: %d", seed, tick, pageCalls.Load())
-				}
-				if len(visible) > maxAlertHistoryPages*pageSize {
-					var maxSec int64
-					for _, h := range visible[:maxAlertHistoryPages*pageSize] {
-						if h.sec > maxSec {
-							maxSec = h.sec
-						}
-					}
-					if maxSec > nowSec {
-						maxSec = nowSec
-					}
-					wantSince := maxSec
-					if maxSec <= prevSince {
-						wantSince = prevSince + 1
-						if wantSince > nowSec {
-							wantSince = nowSec
-						}
-						coverage["same_sec_truncate"]++
-					} else {
-						coverage["multi_sec_truncate"]++
-					}
-					if since["oc_demo"] != wantSince {
-						t.Fatalf("seed=%d tick=%d truncated since=%d, want %d (prev=%d now=%d)", seed, tick, since["oc_demo"], wantSince, prevSince, nowSec)
-					}
-				} else {
-					if since["oc_demo"] != nowSec-5 {
-						t.Fatalf("seed=%d tick=%d normal since=%d, want %d", seed, tick, since["oc_demo"], nowSec-5)
-					}
-					coverage["normal_poll"]++
-				}
 			}
 		}
 
-		// Drain any remaining backlog with clean ticks and verify every P1 alert was eventually notified
-		// and every recovered WARNING stayed recovered.
+		// Final clean drain to catch up to latest nowSec.
 		faultMode = 0
 		for drain := range 10 {
 			nowSec += 60
-			b.pollAlertGroupsTick(context.Background(), since, nowSec)
-			if since["oc_demo"] == nowSec-5 {
+			b.pollAlertGroupsTick(context.Background(), states, nowSec)
+			if st.pageToken == "" && st.since == nowSec-5 {
 				break
 			}
 			if drain == 9 {
-				t.Fatalf("seed=%d backlog failed to drain within 10 ticks: since=%d now=%d", seed, since["oc_demo"], nowSec)
+				t.Fatalf("seed=%d backlog failed to drain within 10 ticks: state=%+v now=%d", seed, st, nowSec)
 			}
 		}
+
 		notifiedBodies := strings.Builder{}
 		for _, e := range ev.events {
 			notifiedBodies.WriteString(e.Body)
 			notifiedBodies.WriteByte('\n')
 		}
 		allNotified := notifiedBodies.String()
-		for inc := range expectedP1 {
+		for inc := range expectedSameSecP1 {
 			if !strings.Contains(allNotified, inc) {
-				t.Fatalf("seed=%d P1 alert %q was never notified after backlog drained", seed, inc)
+				t.Fatalf("seed=%d same-second page>20 P1 alert %q was dropped", seed, inc)
 			}
-			coverage["p1_notified"]++
+			coverage["same_sec_p1_notified"]++
 		}
-		for inc := range recoveredWarn {
+		for inc := range expectedMultiSecP1 {
+			if !strings.Contains(allNotified, inc) {
+				t.Fatalf("seed=%d multi-second P1 alert %q was dropped", seed, inc)
+			}
+			coverage["multi_sec_p1_notified"]++
+		}
+		for inc := range recoveredSameSecWarn {
 			topic, err := b.store.AlertByID("oc_demo", inc)
 			if err != nil || topic == nil || topic.Status != "recovered" {
-				t.Fatalf("seed=%d WARNING %q not recovered: %+v err=%v", seed, inc, topic, err)
+				t.Fatalf("seed=%d same-second WARNING %q recovery was dropped: %+v err=%v", seed, inc, topic, err)
 			}
-			coverage["recovery_kept"]++
+			coverage["same_sec_recovery_kept"]++
+		}
+		for inc := range recoveredMultiSecWarn {
+			topic, err := b.store.AlertByID("oc_demo", inc)
+			if err != nil || topic == nil || topic.Status != "recovered" {
+				t.Fatalf("seed=%d multi-second WARNING %q recovery was dropped: %+v err=%v", seed, inc, topic, err)
+			}
+			coverage["multi_sec_recovery_kept"]++
 		}
 	}
 

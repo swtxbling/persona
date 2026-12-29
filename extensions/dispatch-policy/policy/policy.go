@@ -10,6 +10,8 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // PolicyVersion is the rule set version this build implements. The request's
@@ -262,6 +264,9 @@ func decide(req Request) Response {
 			return Keep(req, ReasonInvalidRouteAlias)
 		}
 	}
+	if req.CurrentRoute != "" && !knownRoutes[req.CurrentRoute] {
+		return Keep(req, ReasonInvalidRouteAlias)
+	}
 
 	switch req.Phase {
 	case PhaseExecution:
@@ -281,6 +286,9 @@ func decide(req Request) Response {
 
 // decideInitial maps a trusted deliverable type to its preferred first route.
 func decideInitial(req Request) Response {
+	if req.QualityFailures != nil && *req.QualityFailures < 0 {
+		return Keep(req, ReasonQualityCountInvalid)
+	}
 	chain, hasChain := routeChain[req.TaskType]
 	if req.TaskType == TypeResearch {
 		return Keep(req, ReasonResearchKeep)
@@ -350,6 +358,9 @@ func decideQuality(req Request) Response {
 		return Keep(req, ReasonQualityCountZero)
 	}
 	if n == 1 {
+		if req.TaskType == "" {
+			return Keep(req, ReasonUnknownClassification)
+		}
 		if !hasExecutionIdentity(req) {
 			return Keep(req, ReasonExecutionIdentityMissing)
 		}
@@ -442,7 +453,24 @@ func nextRoute(req Request) (string, string) {
 }
 
 func hasExecutionIdentity(req Request) bool {
-	return strings.TrimSpace(req.TriggerID) != "" && strings.TrimSpace(req.FailureID) != ""
+	return isValidExecutionIdentity(req.TriggerID) && isValidExecutionIdentity(req.FailureID)
+}
+
+func isValidExecutionIdentity(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || !utf8.ValidString(trimmed) {
+		return false
+	}
+	hasVisible := false
+	for _, r := range trimmed {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			return false
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			hasVisible = true
+		}
+	}
+	return hasVisible
 }
 
 func allowed(list []string, want string) bool {

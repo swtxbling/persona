@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/dispatch-policy/policy"
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -107,6 +108,9 @@ func (decideTool) call(ctx context.Context, raw json.RawMessage) (any, error) {
 // decodeRequest so partial correlation echo still works on malformed args.
 func decodeCallParams(raw json.RawMessage) (wire.MCPToolCallParams, bool, error) {
 	var params wire.MCPToolCallParams
+	if err := validateJSONInput(raw, maxJSONDepth+2); err != nil {
+		return params, false, err
+	}
 	fields, err := decodeStrictObject(raw, knownCallParamFields, "args")
 	if err != nil {
 		return params, false, err
@@ -148,6 +152,9 @@ func decodeRequest(args wire.MCPToolArguments, argsPresent bool) (policy.Request
 		// The conformance harness calls with {}; omitted args produce zero
 		// values that fail the schema-version check into a keep response.
 		return req, nil
+	}
+	if err := validateJSONInput(args, maxJSONDepth+1); err != nil {
+		return req, err
 	}
 	fields, err := decodeStrictObject(args, knownRequestFields, "")
 	if err != nil {
@@ -294,14 +301,116 @@ func matchesAnyFold(key string, known map[string]struct{}) bool {
 }
 
 func validateRawJSON(raw json.RawMessage, depth int) error {
+	return validateRawJSONWithMode(raw, depth, true)
+}
+
+func validateRawJSONDepth(raw json.RawMessage, depth int) error {
+	return validateRawJSONWithMode(raw, depth, false)
+}
+
+func validateRawJSONWithMode(raw json.RawMessage, depth int, rejectDuplicateKeys bool) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	if err := walkJSONValue(dec, depth, true); err != nil {
+	if err := walkJSONValue(dec, depth, rejectDuplicateKeys); err != nil {
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return errMalformedJSON
 	}
 	return nil
+}
+
+// validateJSONInput validates UTF-8 integrity, rejects unpaired UTF-16
+// surrogate escapes that encoding/json would silently turn into U+FFFD, and
+// enforces a hard container nesting bound in a single O(n) pass before
+// json.Decoder allocates or scans nested values.
+func validateJSONInput(data []byte, maxContainerDepth int) error {
+	if !utf8.Valid(data) {
+		return errMalformedJSON
+	}
+	depth := 0
+	inString := false
+	for i := 0; i < len(data); i++ {
+		b := data[i]
+		if inString {
+			if b < 0x20 {
+				return errMalformedJSON
+			}
+			if b == '"' {
+				inString = false
+				continue
+			}
+			if b != '\\' {
+				continue
+			}
+			i++
+			if i >= len(data) {
+				return errMalformedJSON
+			}
+			if data[i] != 'u' {
+				continue
+			}
+			u1, ok := parseHex4(data, i+1)
+			if !ok {
+				return errMalformedJSON
+			}
+			i += 4
+			if u1 >= 0xDC00 && u1 <= 0xDFFF {
+				return errMalformedJSON
+			}
+			if u1 >= 0xD800 && u1 <= 0xDBFF {
+				if i+6 >= len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
+					return errMalformedJSON
+				}
+				u2, ok := parseHex4(data, i+3)
+				if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
+					return errMalformedJSON
+				}
+				i += 6
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			if depth > maxContainerDepth {
+				return errMalformedJSON
+			}
+		case '}', ']':
+			depth--
+			if depth < 0 {
+				return errMalformedJSON
+			}
+		}
+	}
+	if inString || depth != 0 {
+		return errMalformedJSON
+	}
+	return nil
+}
+
+func parseHex4(data []byte, start int) (uint16, bool) {
+	if start < 0 || start+4 > len(data) {
+		return 0, false
+	}
+	var v uint16
+	for j := 0; j < 4; j++ {
+		c := data[start+j]
+		var d uint16
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = (v << 4) | d
+	}
+	return v, true
 }
 
 func walkJSONValue(dec *json.Decoder, depth int, rejectDuplicateKeys bool) error {
@@ -369,6 +478,9 @@ func extractEcho(args wire.MCPToolArguments) policy.Request {
 	if len(args) == 0 {
 		return policy.Request{}
 	}
+	if err := validateJSONInput(args, maxJSONDepth+1); err != nil {
+		return policy.Request{}
+	}
 	dec := json.NewDecoder(bytes.NewReader(args))
 	tok, err := dec.Token()
 	if err != nil || tok != json.Delim('{') {
@@ -408,19 +520,19 @@ func extractEcho(args wire.MCPToolArguments) policy.Request {
 		switch {
 		case strings.EqualFold(key, "action_key"):
 			var raw json.RawMessage
-			if err := dec.Decode(&raw); err != nil {
+			if err := dec.Decode(&raw); err != nil || validateRawJSONDepth(raw, 1) != nil {
 				return policy.Request{}
 			}
 			handle(&ak, key == "action_key", raw)
 		case strings.EqualFold(key, "revision"):
 			var raw json.RawMessage
-			if err := dec.Decode(&raw); err != nil {
+			if err := dec.Decode(&raw); err != nil || validateRawJSONDepth(raw, 1) != nil {
 				return policy.Request{}
 			}
 			handle(&rev, key == "revision", raw)
 		case strings.EqualFold(key, "policy_version"):
 			var raw json.RawMessage
-			if err := dec.Decode(&raw); err != nil {
+			if err := dec.Decode(&raw); err != nil || validateRawJSONDepth(raw, 1) != nil {
 				return policy.Request{}
 			}
 			handle(&pv, key == "policy_version", raw)

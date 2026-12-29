@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"math/rand"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // TestRouteChainBoundaries walks every routing chain end to end: first route,
@@ -550,13 +550,17 @@ func assertDecisionInvariants(t *testing.T, label string, req Request, got Respo
 		t.Fatalf("%s: stalled signal must never leave keep: req=%+v got=%+v", label, req, got)
 	}
 	if req.SchemaVersion != SchemaVersion || req.Locked || req.Phase == "" || !knownPhases[req.Phase] ||
-		(req.Signal != "" && !knownSignals[req.Signal]) || hasUnknownRouteAlias(req.AllowedRoutes) {
+		(req.Signal != "" && !knownSignals[req.Signal]) || hasUnknownRouteAlias(req.AllowedRoutes) ||
+		(req.CurrentRoute != "" && !knownRoutes[req.CurrentRoute]) {
 		if got.Action != ActionKeep {
 			t.Fatalf("%s: fail-closed guard violated: req=%+v got=%+v", label, req, got)
 		}
 	}
 	if (req.Phase == PhaseInitial || req.Phase == PhaseReview) && req.Signal != "" && req.Signal != SignalNone && got.Action != ActionKeep {
 		t.Fatalf("%s: out-of-phase signal emitted action: req=%+v got=%+v", label, req, got)
+	}
+	if (req.Phase == PhaseInitial || req.Phase == PhaseReview) && req.QualityFailures != nil && *req.QualityFailures < 0 && got.Action != ActionKeep {
+		t.Fatalf("%s: negative quality failures in %s emitted action: req=%+v got=%+v", label, req.Phase, req, got)
 	}
 
 	switch got.Action {
@@ -575,6 +579,9 @@ func assertDecisionInvariants(t *testing.T, label string, req Request, got Respo
 		if req.Signal != "" && req.Signal != SignalNone {
 			t.Fatalf("%s: route emitted with execution signal %q: got=%+v", label, req.Signal, got)
 		}
+		if req.QualityFailures != nil && *req.QualityFailures < 0 {
+			t.Fatalf("%s: route emitted with negative quality failures %d", label, *req.QualityFailures)
+		}
 		if got.Route != chain[0] || !slices.Contains(req.AllowedRoutes, got.Route) {
 			t.Fatalf("%s: route %q not preferred/whitelisted in %v", label, got.Route, req.AllowedRoutes)
 		}
@@ -588,11 +595,11 @@ func assertDecisionInvariants(t *testing.T, label string, req Request, got Respo
 		if req.QualityFailures == nil || *req.QualityFailures != 1 || got.Route != "" {
 			t.Fatalf("%s: retry requires failures=1 and empty route: req=%+v got=%+v", label, req, got)
 		}
-		if req.TaskType != "" && !knownTaskTypes[req.TaskType] {
-			t.Fatalf("%s: retry emitted for invalid task type %q", label, req.TaskType)
+		if !knownTaskTypes[req.TaskType] {
+			t.Fatalf("%s: retry emitted for missing or invalid task type %q", label, req.TaskType)
 		}
-		if strings.TrimSpace(req.TriggerID) == "" || strings.TrimSpace(req.FailureID) == "" {
-			t.Fatalf("%s: retry emitted with blank execution identity: req=%+v", label, req)
+		if !hasExecutionIdentity(req) {
+			t.Fatalf("%s: retry emitted with invalid execution identity: req=%+v", label, req)
 		}
 		if got.Reason != ReasonQualityRetryFirst {
 			t.Fatalf("%s: retry reason = %q", label, got.Reason)
@@ -607,8 +614,8 @@ func assertDecisionInvariants(t *testing.T, label string, req Request, got Respo
 		if !knownTaskTypes[req.TaskType] {
 			t.Fatalf("%s: handoff emitted for invalid task type %q", label, req.TaskType)
 		}
-		if strings.TrimSpace(req.TriggerID) == "" || strings.TrimSpace(req.FailureID) == "" {
-			t.Fatalf("%s: handoff emitted with blank execution identity: req=%+v", label, req)
+		if !hasExecutionIdentity(req) {
+			t.Fatalf("%s: handoff emitted with invalid execution identity: req=%+v", label, req)
 		}
 		chain := routeChain[req.TaskType]
 		if len(chain) < 2 {
@@ -733,4 +740,500 @@ func TestConcurrentDecideDeterminism(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+// TestInvalidCurrentRouteFailsClosed verifies that an unknown, forged, or
+// whitespace-padded current_route fails closed with invalid_route_alias_keep
+// across initial, review, and execution quality paths (including retry=1).
+func TestInvalidCurrentRouteFailsClosed(t *testing.T) {
+	badRoutes := []string{"unknown-model-9", " seed ", "\tseed\n", "SEED", "seed\x00"}
+	for _, bad := range badRoutes {
+		t.Run("initial/"+bad, func(t *testing.T) {
+			req := baseReq()
+			req.Phase = PhaseInitial
+			req.TaskType = TypeArchitecture
+			req.CurrentRoute = bad
+			got := Decide(req)
+			if got.Action != ActionKeep || got.Route != "" || got.Reason != ReasonInvalidRouteAlias {
+				t.Fatalf("initial current_route=%q: got %+v, want keep/%s", bad, got, ReasonInvalidRouteAlias)
+			}
+		})
+		t.Run("review/"+bad, func(t *testing.T) {
+			req := baseReq()
+			req.Phase = PhaseReview
+			req.TaskType = TypeReview
+			req.CurrentRoute = bad
+			got := Decide(req)
+			if got.Action != ActionKeep || got.Route != "" || got.Reason != ReasonInvalidRouteAlias {
+				t.Fatalf("review current_route=%q: got %+v, want keep/%s", bad, got, ReasonInvalidRouteAlias)
+			}
+		})
+		for _, failures := range []int{1, 2} {
+			t.Run(fmt.Sprintf("execution_quality_%d/%q", failures, bad), func(t *testing.T) {
+				req := baseReq()
+				req.Phase = PhaseExecution
+				req.Signal = SignalQuality
+				req.TaskType = TypeDevelopment
+				req.CurrentRoute = bad
+				req.QualityFailures = intPtr(failures)
+				req.TriggerID = "event-1"
+				req.FailureID = "defect-1"
+				got := Decide(req)
+				if got.Action != ActionKeep || got.Route != "" || got.Reason != ReasonInvalidRouteAlias {
+					t.Fatalf("execution current_route=%q n=%d: got %+v, want keep/%s", bad, failures, got, ReasonInvalidRouteAlias)
+				}
+			})
+		}
+	}
+}
+
+// TestNegativeQualityFailuresInitialAndReviewFailClosed verifies that a
+// negative quality_failures count fails closed even at initial and review
+// decision points instead of proposing a route.
+func TestNegativeQualityFailuresInitialAndReviewFailClosed(t *testing.T) {
+	for _, phase := range []string{PhaseInitial, PhaseReview} {
+		for _, n := range []int{-1, -100, -maxTestInt - 1} {
+			t.Run(fmt.Sprintf("%s_%d", phase, n), func(t *testing.T) {
+				req := baseReq()
+				req.Phase = phase
+				req.TaskType = TypeArchitecture
+				req.Signal = SignalNone
+				req.QualityFailures = intPtr(n)
+				got := Decide(req)
+				if got.Action != ActionKeep || got.Route != "" || got.Reason != ReasonQualityCountInvalid {
+					t.Fatalf("phase=%s failures=%d: got %+v, want keep/%s", phase, n, got, ReasonQualityCountInvalid)
+				}
+			})
+		}
+		// Out-of-phase execution signal still takes precedence over negative count.
+		t.Run(phase+"_out_of_phase_precedence", func(t *testing.T) {
+			req := baseReq()
+			req.Phase = phase
+			req.TaskType = TypeArchitecture
+			req.Signal = SignalQuality
+			req.QualityFailures = intPtr(-1)
+			got := Decide(req)
+			if got.Action != ActionKeep || got.Reason != ReasonExecutionSignalOutOfPhase {
+				t.Fatalf("phase=%s out-of-phase negative: got %+v, want keep/%s", phase, got, ReasonExecutionSignalOutOfPhase)
+			}
+		})
+	}
+}
+
+// TestEmptyTaskTypeQualityRetryFailsClosed verifies that an omitted task_type
+// fails closed on a first quality failure instead of emitting ActionRetry,
+// while preserving explicit unknown retry and existing count/no-chain reasons.
+func TestEmptyTaskTypeQualityRetryFailsClosed(t *testing.T) {
+	req := baseReq()
+	req.Phase = PhaseExecution
+	req.Signal = SignalQuality
+	req.TaskType = ""
+	req.CurrentRoute = RouteSeed
+	req.QualityFailures = intPtr(1)
+	req.TriggerID = "event-1"
+	req.FailureID = "defect-1"
+	got := Decide(req)
+	if got.Action != ActionKeep || got.Route != "" || got.Reason != ReasonUnknownClassification {
+		t.Fatalf("empty task_type quality=1: got %+v, want keep/%s", got, ReasonUnknownClassification)
+	}
+
+	// Explicit "unknown" remains a valid enum for first-failure retry.
+	req.TaskType = TypeUnknown
+	gotUnknown := Decide(req)
+	if gotUnknown.Action != ActionRetry || gotUnknown.Route != "" || gotUnknown.Reason != ReasonQualityRetryFirst {
+		t.Fatalf("explicit unknown quality=1: got %+v, want retry", gotUnknown)
+	}
+}
+
+// TestExecutionIdentityInvisibleAndControlCharsFailClosed verifies that
+// zero-width format characters, BiDi overrides, C0/C1 control characters,
+// embedded line/paragraph separators, lone combining marks, and invalid UTF-8
+// cannot satisfy execution identity checks for retry or handoff.
+func TestExecutionIdentityInvisibleAndControlCharsFailClosed(t *testing.T) {
+	badIDs := []struct {
+		name string
+		val  string
+	}{
+		{"zwsp", "\u200b"},
+		{"zwnj", "\u200c"},
+		{"zwj", "\u200d"},
+		{"word_joiner", "\u2060"},
+		{"bom", "\ufeff"},
+		{"bidi_rlo", "\u202e"},
+		{"soft_hyphen", "\u00ad"},
+		{"nul_only", "\x00"},
+		{"esc_only", "\x1b"},
+		{"del_only", "\x7f"},
+		{"c1_control", "\u009f"},
+		{"embedded_nul", "event-1\x00spoof"},
+		{"embedded_esc", "event-1\x1b[31m"},
+		{"embedded_newline", "event-1\nfake"},
+		{"embedded_tab", "event-1\tspoof"},
+		{"embedded_line_sep", "event-1\u2028spoof"},
+		{"embedded_para_sep", "event-1\u2029spoof"},
+		{"embedded_zwsp", "event-1\u200b"},
+		{"embedded_bidi", "event-1\u202e"},
+		{"combining_mark_only", "\u0301"},
+		{"invalid_utf8", string([]byte{0xff, 0xfe})},
+	}
+
+	for _, bad := range badIDs {
+		for _, failures := range []int{1, 2} {
+			for _, side := range []string{"trigger", "failure", "both"} {
+				t.Run(fmt.Sprintf("%s_n%d_%s", bad.name, failures, side), func(t *testing.T) {
+					req := baseReq()
+					req.Phase = PhaseExecution
+					req.Signal = SignalQuality
+					req.TaskType = TypeDevelopment
+					req.CurrentRoute = RouteSeed
+					req.QualityFailures = intPtr(failures)
+					req.TriggerID = "event-valid"
+					req.FailureID = "defect-valid"
+					switch side {
+					case "trigger":
+						req.TriggerID = bad.val
+					case "failure":
+						req.FailureID = bad.val
+					case "both":
+						req.TriggerID = bad.val
+						req.FailureID = bad.val
+					}
+					got := Decide(req)
+					if got.Action != ActionKeep || got.Route != "" || got.Reason != ReasonExecutionIdentityMissing {
+						t.Fatalf("bad=%s n=%d side=%s: got %+v, want keep/%s", bad.name, failures, side, got, ReasonExecutionIdentityMissing)
+					}
+				})
+			}
+		}
+	}
+
+	// Control: normal padded ASCII and Unicode identifiers remain valid.
+	for _, okID := range []string{"event-1", "  event-1  ", "\tdefect_2\n", "uuid:550e8400-e29b-41d4-a716-446655440000", "req-α-1"} {
+		req := baseReq()
+		req.Phase = PhaseExecution
+		req.Signal = SignalQuality
+		req.TaskType = TypeDevelopment
+		req.CurrentRoute = RouteSeed
+		req.QualityFailures = intPtr(1)
+		req.TriggerID = okID
+		req.FailureID = okID
+		got := Decide(req)
+		if got.Action != ActionRetry || got.Reason != ReasonQualityRetryFirst {
+			t.Fatalf("valid identity %q rejected: got %+v", okID, got)
+		}
+	}
+}
+
+// referenceDecide is an independent declarative reference model of the
+// dispatch policy state machine and fail-closed precedence contract.
+func referenceDecide(ctx context.Context, req Request) Response {
+	keep := func(reason string) Response {
+		return Response{
+			SchemaVersion: SchemaVersion,
+			ActionKey:     req.ActionKey,
+			Revision:      req.Revision,
+			PolicyVersion: req.PolicyVersion,
+			Action:        ActionKeep,
+			Route:         "",
+			Reason:        reason,
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		if ctx.Err() == context.Canceled {
+			return keep(ReasonCancelledFallback)
+		}
+		return keep(ReasonTimeoutFallback)
+	}
+	if req.SchemaVersion != SchemaVersion {
+		return keep(ReasonUnsupportedSchema)
+	}
+	if req.Locked {
+		return keep(ReasonLockedKeep)
+	}
+	if req.Phase == "" {
+		return keep(ReasonMissingPhase)
+	}
+	if req.Phase != PhaseInitial && req.Phase != PhaseReview && req.Phase != PhaseExecution {
+		return keep(ReasonInvalidPhase)
+	}
+	validSignals := []string{"", SignalNone, SignalProgress, SignalExternal, SignalDecision, SignalStalled, SignalQuality}
+	if !slices.Contains(validSignals, req.Signal) {
+		return keep(ReasonInvalidSignal)
+	}
+	validRoutes := []string{RouteSeed, RouteSolMax, RouteNeonMedium, RouteNeonHigh, RouteNeonXHigh, RouteAstra, RouteOpus55}
+	for _, r := range req.AllowedRoutes {
+		if !slices.Contains(validRoutes, r) {
+			return keep(ReasonInvalidRouteAlias)
+		}
+	}
+	if req.CurrentRoute != "" && !slices.Contains(validRoutes, req.CurrentRoute) {
+		return keep(ReasonInvalidRouteAlias)
+	}
+
+	if req.Phase == PhaseInitial || req.Phase == PhaseReview {
+		if req.Signal != "" && req.Signal != SignalNone {
+			return keep(ReasonExecutionSignalOutOfPhase)
+		}
+		if req.QualityFailures != nil && *req.QualityFailures < 0 {
+			return keep(ReasonQualityCountInvalid)
+		}
+		if req.TaskType == TypeResearch {
+			return keep(ReasonResearchKeep)
+		}
+		chain, ok := routeChain[req.TaskType]
+		if !ok {
+			return keep(ReasonUnknownClassification)
+		}
+		if len(req.AllowedRoutes) == 0 {
+			return keep(ReasonNoAllowedRoutes)
+		}
+		if !slices.Contains(req.AllowedRoutes, chain[0]) {
+			return keep(ReasonRouteNotAllowed)
+		}
+		return Response{
+			SchemaVersion: SchemaVersion,
+			ActionKey:     req.ActionKey,
+			Revision:      req.Revision,
+			PolicyVersion: req.PolicyVersion,
+			Action:        ActionRoute,
+			Route:         chain[0],
+			Reason:        reasonForType[req.TaskType],
+		}
+	}
+
+	switch req.Signal {
+	case SignalStalled:
+		return keep(ReasonStalledObservationOnly)
+	case SignalProgress:
+		return keep(ReasonProgressKeep)
+	case SignalExternal:
+		return keep(ReasonExternalKeep)
+	case SignalDecision:
+		return keep(ReasonDecisionKeep)
+	case SignalNone, "":
+		return keep(ReasonSignalNoneKeep)
+	case SignalQuality:
+		if req.TaskType != "" && !knownTaskTypes[req.TaskType] {
+			return keep(ReasonInvalidTaskType)
+		}
+		if req.QualityFailures == nil {
+			return keep(ReasonQualityCountMissing)
+		}
+		n := *req.QualityFailures
+		if n < 0 {
+			return keep(ReasonQualityCountInvalid)
+		}
+		if n == 0 {
+			return keep(ReasonQualityCountZero)
+		}
+		if n == 1 {
+			if req.TaskType == "" {
+				return keep(ReasonUnknownClassification)
+			}
+			if !hasExecutionIdentity(req) {
+				return keep(ReasonExecutionIdentityMissing)
+			}
+			return Response{
+				SchemaVersion: SchemaVersion,
+				ActionKey:     req.ActionKey,
+				Revision:      req.Revision,
+				PolicyVersion: req.PolicyVersion,
+				Action:        ActionRetry,
+				Route:         "",
+				Reason:        ReasonQualityRetryFirst,
+			}
+		}
+		if n == 2 {
+			if !hasExecutionIdentity(req) {
+				return keep(ReasonExecutionIdentityMissing)
+			}
+			chain := routeChain[req.TaskType]
+			if len(chain) < 2 {
+				return keep(ReasonNoNextRoute)
+			}
+			idx := 0
+			if req.CurrentRoute != "" {
+				idx = slices.Index(chain, req.CurrentRoute)
+				if idx < 0 {
+					return keep(ReasonNextRouteNotInChain)
+				}
+			}
+			if idx+1 >= len(chain) {
+				return keep(ReasonNoNextRoute)
+			}
+			next := chain[idx+1]
+			if len(req.AllowedRoutes) == 0 {
+				return keep(ReasonNoAllowedRoutes)
+			}
+			if !slices.Contains(req.AllowedRoutes, next) {
+				if next == RouteAstra && slices.Contains(req.AllowedRoutes, RouteSolMax) {
+					next = RouteSolMax
+				} else {
+					return keep(ReasonNextRouteNotAllowed)
+				}
+			}
+			return Response{
+				SchemaVersion: SchemaVersion,
+				ActionKey:     req.ActionKey,
+				Revision:      req.Revision,
+				PolicyVersion: req.PolicyVersion,
+				Action:        ActionHandoff,
+				Route:         next,
+				Reason:        ReasonQualityEscalateSecond,
+			}
+		}
+		return keep(ReasonQualityStayAfter)
+	}
+	return keep(ReasonInvalidSignal)
+}
+
+// TestPolicyReferenceModelPropertyAcross20Seeds runs a 20-seed deterministic
+// state-machine and reference-model property test comparing Decide and
+// DecideContext against referenceDecide over multi-step task lifecycles
+// (initial -> review -> execution retry/handoff/stall/lock/cancel/timeout)
+// with anti-vacuity coverage counters for every hardened guard branch.
+func TestPolicyReferenceModelPropertyAcross20Seeds(t *testing.T) {
+	allRoutes := []string{RouteSeed, RouteSolMax, RouteNeonMedium, RouteNeonHigh, RouteNeonXHigh, RouteAstra, RouteOpus55}
+	phases := []string{PhaseInitial, PhaseReview, PhaseExecution, PhaseExecution, PhaseExecution, "", "live"}
+	signals := []string{"", SignalNone, SignalProgress, SignalExternal, SignalDecision, SignalStalled, SignalQuality, SignalQuality, SignalQuality, "weird"}
+	taskTypes := []string{
+		TypeArchitecture, TypeComplexPlan, TypePlan, TypeDevelopment,
+		TypeFrontend, TypeReview, TypeVisual, TypeDiagnose,
+		TypeResearch, TypeUnknown, "", "invalid_type",
+	}
+	badCurrents := []string{"unknown_route", " seed ", "SEED"}
+	badIDs := []string{"", "   ", "\t\n", "\u200b", "\ufeff", "\x00", "event-1\x00", "event-1\u2028", "\u0301"}
+	goodIDs := []string{"event-1", "  event-2  ", "defect-1", "\tdefect-2\n"}
+	countsPool := []*int{nil, intPtr(-5), intPtr(-1), intPtr(0), intPtr(1), intPtr(1), intPtr(2), intPtr(2), intPtr(3)}
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	expiredCtx, expireCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expireCancel()
+	ctxs := []context.Context{context.Background(), context.Background(), context.Background(), context.Background(), cancelledCtx, expiredCtx}
+
+	coverage := map[string]int{}
+	const numSeeds = 20
+	const stepsPerSeed = 350
+
+	for seed := int64(1); seed <= numSeeds; seed++ {
+		rng := rand.New(rand.NewSource(20261229*100 + seed))
+		for step := 0; step < stepsPerSeed; step++ {
+			schema := SchemaVersion
+			if rng.Intn(12) == 0 {
+				schema = rng.Intn(3)
+			}
+			taskType := taskTypes[rng.Intn(len(taskTypes))]
+			phase := phases[rng.Intn(len(phases))]
+			signal := signals[rng.Intn(len(signals))]
+
+			var allowed []string
+			switch rng.Intn(7) {
+			case 0:
+				allowed = nil
+			case 1:
+				allowed = []string{}
+			case 2:
+				allowed = []string{RouteSeed, "bad_alias"}
+			case 3:
+				allowed = []string{RouteSeed, RouteNeonMedium, RouteNeonXHigh, RouteSolMax}
+			case 4:
+				allowed = slices.Clone(allRoutes)
+			default:
+				k := 1 + rng.Intn(len(allRoutes))
+				allowed = make([]string, k)
+				for j := range allowed {
+					allowed[j] = allRoutes[rng.Intn(len(allRoutes))]
+				}
+			}
+
+			var current string
+			switch rng.Intn(6) {
+			case 0:
+				current = ""
+			case 1:
+				current = badCurrents[rng.Intn(len(badCurrents))]
+			case 2:
+				if chain, ok := routeChain[taskType]; ok {
+					current = chain[0]
+				} else {
+					current = RouteSeed
+				}
+			default:
+				current = allRoutes[rng.Intn(len(allRoutes))]
+			}
+
+			var triggerID, failureID string
+			switch rng.Intn(4) {
+			case 0, 1:
+				triggerID = goodIDs[rng.Intn(len(goodIDs))]
+				failureID = goodIDs[rng.Intn(len(goodIDs))]
+			case 2:
+				triggerID = badIDs[rng.Intn(len(badIDs))]
+				failureID = goodIDs[rng.Intn(len(goodIDs))]
+			default:
+				triggerID = goodIDs[rng.Intn(len(goodIDs))]
+				failureID = badIDs[rng.Intn(len(badIDs))]
+			}
+
+			req := Request{
+				SchemaVersion:   schema,
+				TodoID:          fmt.Sprintf("todo-%d", seed),
+				Revision:        fmt.Sprintf("rev-%d-%d", seed, step),
+				AttemptID:       fmt.Sprintf("att-%d", step),
+				PolicyVersion:   "v1",
+				ActionKey:       fmt.Sprintf("ak-%d-%d", seed, step),
+				Phase:           phase,
+				TaskType:        taskType,
+				Signal:          signal,
+				AllowedRoutes:   allowed,
+				CurrentRoute:    current,
+				Locked:          rng.Intn(10) == 0,
+				QualityFailures: countsPool[rng.Intn(len(countsPool))],
+				StallConfirmed:  rng.Intn(2) == 0,
+				TriggerID:       triggerID,
+				FailureID:       failureID,
+			}
+
+			ctx := ctxs[rng.Intn(len(ctxs))]
+			got := DecideContext(ctx, req)
+			want := referenceDecide(ctx, req)
+			if got != want {
+				t.Fatalf("seed=%d step=%d ctxErr=%v req=%+v: got=%+v want=%+v", seed, step, ctx.Err(), req, got, want)
+			}
+			if ctx.Err() == nil {
+				assertDecisionInvariants(t, fmt.Sprintf("seed-%d-step-%d", seed, step), req, got)
+			}
+
+			coverage[got.Action]++
+			coverage[got.Reason]++
+			if ctx.Err() == nil && req.CurrentRoute != "" && !knownRoutes[req.CurrentRoute] && got.Reason == ReasonInvalidRouteAlias {
+				coverage["guard_invalid_current_route"]++
+			}
+			if ctx.Err() == nil && (req.Phase == PhaseInitial || req.Phase == PhaseReview) && req.QualityFailures != nil && *req.QualityFailures < 0 && got.Reason == ReasonQualityCountInvalid {
+				coverage["guard_initial_negative_failures"]++
+			}
+			if ctx.Err() == nil && req.Phase == PhaseExecution && req.Signal == SignalQuality && req.TaskType == "" && req.QualityFailures != nil && *req.QualityFailures == 1 && got.Reason == ReasonUnknownClassification {
+				coverage["guard_empty_task_type_retry"]++
+			}
+			if ctx.Err() == nil && got.Reason == ReasonExecutionIdentityMissing &&
+				(req.TriggerID == "\u200b" || req.TriggerID == "\ufeff" || req.TriggerID == "\x00" || req.FailureID == "\u200b" || req.FailureID == "\ufeff" || req.FailureID == "\x00") {
+				coverage["guard_invisible_control_identity"]++
+			}
+		}
+	}
+
+	required := []string{
+		ActionKeep, ActionRoute, ActionRetry, ActionHandoff,
+		ReasonCancelledFallback, ReasonTimeoutFallback,
+		"guard_invalid_current_route",
+		"guard_initial_negative_failures",
+		"guard_empty_task_type_retry",
+		"guard_invisible_control_identity",
+	}
+	for _, key := range required {
+		if coverage[key] == 0 {
+			t.Fatalf("anti-vacuity failure: 20-seed reference model never observed %q", key)
+		}
+	}
 }

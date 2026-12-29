@@ -1152,3 +1152,30 @@ func TestScheduleRunBuiltinAndExternal(t *testing.T) {
 		}
 	})
 }
+
+func TestParseSystemdUnitRejectsOptionInjection(t *testing.T) {
+	for _, bad := range []string{
+		"-Hops@box-1.service",
+		"-Mbox-1.service",
+		"--host.service",
+		"--system.service",
+		"-q.service",
+		".hidden.service",
+		"-persona-backup.service",
+	} {
+		if _, err := ParseSystemdUnit(bad); err == nil {
+			t.Errorf("ParseSystemdUnit(%q) succeeded, want option-injection rejection", bad)
+		}
+	}
+	for _, good := range []string{
+		"",
+		"persona-backup.service",
+		"backup@node-a.service",
+		"_backup.service",
+		"01-backup.service",
+	} {
+		if _, err := ParseSystemdUnit(good); err != nil {
+			t.Errorf("ParseSystemdUnit(%q) failed: %v", good, err)
+		}
+	}
+}

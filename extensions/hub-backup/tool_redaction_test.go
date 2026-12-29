@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1778,4 +1779,407 @@ func TestPropertyRedactToolTextForConfigBoundedAndIdempotent(t *testing.T) {
 			rt.Fatalf("not idempotent for host=%q dir=%q:\n   in=%q\n once=%q\ntwice=%q", rawHost, dirPart, input, once, twice)
 		}
 	})
+}
+
+func buildFakePEMBlock(label string, bodyLines int, tokenPrefix string) (string, []string) {
+	var b strings.Builder
+	b.WriteString("-----BEGIN ")
+	b.WriteString(label)
+	b.WriteString("-----\n")
+	secrets := make([]string, 0, bodyLines)
+	for i := 0; i < bodyLines; i++ {
+		seg := fmt.Sprintf("%sLINE%02dSECRETBASE64DATA%04d==", tokenPrefix, i, i*17+3)
+		secrets = append(secrets, seg)
+		b.WriteString(seg)
+		b.WriteByte('\n')
+	}
+	b.WriteString("-----END ")
+	b.WriteString(label)
+	b.WriteString("-----\n")
+	return b.String(), secrets
+}
+
+func TestReadTailLinesRedactsMultilineAndTallPEMBlocks(t *testing.T) {
+	t.Run("tall_pem_block_exceeding_max_lines_never_leaks_to_tail_or_ui", func(t *testing.T) {
+		root := t.TempDir()
+		logPath := filepath.Join(root, "backup.log")
+		pemBlock, secrets := buildFakePEMBlock("RSA PRIVATE KEY", 25, "MIIEKEY")
+		content := "[2026-12-30 03:30:00+0000] starting backup\n" +
+			pemBlock +
+			"[2026-12-30 03:30:05+0000] backup completed\n"
+		if err := os.WriteFile(logPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		lines, err := readTailLines(logPath, defaultLogTailLines)
+		if err != nil {
+			t.Fatalf("readTailLines failed: %v", err)
+		}
+		joined := strings.Join(lines, "\n")
+		if !strings.Contains(joined, "[REDACTED_PEM]") {
+			t.Fatalf("expected [REDACTED_PEM] in tail lines, got:\n%s", joined)
+		}
+		if !strings.Contains(joined, "backup completed") {
+			t.Fatalf("expected trailing log line to survive, got:\n%s", joined)
+		}
+		for _, sec := range secrets {
+			if strings.Contains(joined, sec) {
+				t.Fatalf("readTailLines leaked PEM body line %q in:\n%s", sec, joined)
+			}
+		}
+
+		// Verify the rendered detail UI view never leaks any PEM body line either.
+		now := time.Date(2026, 12, 30, 4, 0, 0, 0, time.UTC)
+		cfg := Config{
+			Mode:            ModeExternal,
+			StatusFile:      filepath.Join(root, "status.json"),
+			LogFile:         logPath,
+			StaleAfterHours: 36,
+			LogTailLines:    defaultLogTailLines,
+		}
+		svc := newService(deps{
+			now:       func() time.Time { return now },
+			homeDir:   func() (string, error) { return root, nil },
+			readFile:  func(string, int64) ([]byte, error) { return nil, os.ErrNotExist },
+			readTail:  readTailLines,
+			triggerer: &fakeRunner{},
+			cmdExec:   &fakeCmdExec{},
+		})
+		svc.config.Store(&cfg)
+		view, err := svc.renderUI(context.Background(), &ext.UIRequest{
+			UIParams: wire.UIParams{Contribution: PageID, Locale: "en"},
+		})
+		if err != nil {
+			t.Fatalf("renderUI failed: %v", err)
+		}
+		rawView, err := json.Marshal(view)
+		if err != nil {
+			t.Fatal(err)
+		}
+		viewStr := string(rawView)
+		for _, sec := range secrets {
+			if strings.Contains(viewStr, sec) {
+				t.Fatalf("rendered UI leaked PEM body line %q", sec)
+			}
+		}
+		if !strings.Contains(viewStr, "[REDACTED_PEM]") {
+			t.Fatalf("rendered UI missing [REDACTED_PEM] marker")
+		}
+	})
+
+	t.Run("pem_block_straddling_64kib_seek_boundary_never_leaks", func(t *testing.T) {
+		root := t.TempDir()
+		logPath := filepath.Join(root, "backup.log")
+		var b strings.Builder
+		b.WriteString("[2026-12-30 03:29:00+0000] header before pem\n")
+		beginPos := b.Len()
+		b.WriteString("-----BEGIN PRIVATE KEY-----\n")
+		var allSecrets []string
+		for i := 0; i < 40; i++ {
+			seg := fmt.Sprintf("STRADDLEKEYBODY%02dABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/==", i)
+			allSecrets = append(allSecrets, seg)
+			b.WriteString(seg)
+			b.WriteByte('\n')
+		}
+		endPos := b.Len()
+		b.WriteString("-----END PRIVATE KEY-----\n")
+		b.WriteString("[2026-12-30 03:31:00+0000] after straddled pem\n")
+		// Add 32 long lines (~64.2 KiB) so size - maxLogReadBytes lands strictly between
+		// beginPos and endPos while keeping END + trailing lines within maxLogTailLines (50).
+		tailPad := "[2026-12-30 03:31:01+0000] " + strings.Repeat("x", 1980) + "\n"
+		for i := 0; i < 32; i++ {
+			b.WriteString(tailPad)
+		}
+		seekOffset := b.Len() - maxLogReadBytes
+		if seekOffset <= beginPos || seekOffset >= endPos {
+			t.Fatalf("seekOffset=%d must land inside PEM body (%d..%d)", seekOffset, beginPos, endPos)
+		}
+		if err := os.WriteFile(logPath, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		lines, err := readTailLines(logPath, maxLogTailLines)
+		if err != nil {
+			t.Fatalf("readTailLines failed: %v", err)
+		}
+		joined := strings.Join(lines, "\n")
+		if !strings.Contains(joined, "[REDACTED_PEM]") {
+			t.Fatalf("expected [REDACTED_PEM] for straddling PEM tail, got %d lines", len(lines))
+		}
+		for _, sec := range allSecrets {
+			if strings.Contains(joined, sec) {
+				t.Fatalf("straddling PEM body leaked %q", sec)
+			}
+		}
+		if !strings.Contains(joined, "after straddled pem") {
+			t.Fatalf("expected post-PEM log line to be preserved")
+		}
+	})
+
+	t.Run("truncated_unclosed_pem_block_scrubbed_preserving_following_logs", func(t *testing.T) {
+		in := "error loading key:\n" +
+			"-----BEGIN OPENSSH PRIVATE KEY-----\n" +
+			"Proc-Type: 4,ENCRYPTED\n" +
+			"b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0\n" +
+			"AAAAGAAAABBBSECRETCHUNK998877665544332211==\n" +
+			"[2026-12-30 03:32:00+0000] next safe log line\n"
+		got := RedactSensitive(in)
+		for _, leak := range []string{
+			"b3BlbnNzaC1rZXktdjE",
+			"SECRETCHUNK998877665544332211",
+			"Proc-Type: 4,ENCRYPTED",
+		} {
+			if strings.Contains(got, leak) {
+				t.Fatalf("RedactSensitive leaked truncated PEM fragment %q in:\n%s", leak, got)
+			}
+		}
+		if !strings.Contains(got, "[REDACTED_PEM]") {
+			t.Fatalf("expected [REDACTED_PEM] in:\n%s", got)
+		}
+		if !strings.Contains(got, "[2026-12-30 03:32:00+0000] next safe log line") {
+			t.Fatalf("dropped subsequent safe log line in:\n%s", got)
+		}
+		if again := RedactSensitive(got); again != got {
+			t.Fatalf("not idempotent:\nfirst:  %q\nsecond: %q", got, again)
+		}
+	})
+}
+
+func TestRedactionEnforcesExactMarkerWhitelistAndWrappedSSH(t *testing.T) {
+	t.Run("forged_redacted_prefix_in_kv_user_role_and_host_rules", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			input string
+			leaks []string
+		}{
+			{
+				name:  "unquoted_password_forged_marker",
+				input: "error: password=[REDACTED_s3cr3t99] failed",
+				leaks: []string{"s3cr3t99", "REDACTED_s3cr3t99"},
+			},
+			{
+				name:  "unquoted_token_forged_marker",
+				input: "auth token=[REDACTED_tok88] rejected",
+				leaks: []string{"tok88", "REDACTED_tok88"},
+			},
+			{
+				name:  "quoted_for_user_forged_marker",
+				input: `FATAL: password authentication failed for user "[REDACTED_pgalice]"`,
+				leaks: []string{"pgalice", "REDACTED_pgalice"},
+			},
+			{
+				name:  "bare_for_user_forged_marker",
+				input: `FATAL: password authentication failed for user [REDACTED_pgalice]`,
+				leaks: []string{"pgalice", "REDACTED_pgalice"},
+			},
+			{
+				name:  "quoted_role_forged_marker",
+				input: `ERROR: role "[REDACTED_pgadmin]" does not exist`,
+				leaks: []string{"pgadmin", "REDACTED_pgadmin"},
+			},
+			{
+				name:  "bare_role_forged_marker",
+				input: `ERROR: role [REDACTED_pgadmin] does not exist`,
+				leaks: []string{"pgadmin", "REDACTED_pgadmin"},
+			},
+			{
+				name:  "user_assign_quoted_forged_marker",
+				input: `pguser="[REDACTED_pgalice]" failed`,
+				leaks: []string{"pgalice", "REDACTED_pgalice"},
+			},
+			{
+				name:  "user_assign_bare_forged_marker",
+				input: `user=[REDACTED_pgalice] failed`,
+				leaks: []string{"pgalice", "REDACTED_pgalice"},
+			},
+			{
+				name:  "host_port_phrase_forged_marker",
+				input: `ssh: connect to host "[REDACTED_box-1]" port 22`,
+				leaks: []string{"box-1", "REDACTED_box-1", "22"},
+			},
+			{
+				name:  "host_port_phrase_unquoted_forged_marker",
+				input: `ssh: connect to host [REDACTED_box-1] port 22`,
+				leaks: []string{"box-1", "REDACTED_box-1", "22"},
+			},
+			{
+				name:  "server_port_phrase_forged_marker",
+				input: `connection to server at "[REDACTED_box-1]", port 5432 failed`,
+				leaks: []string{"box-1", "REDACTED_box-1", "5432"},
+			},
+			{
+				name:  "server_port_phrase_unquoted_forged_marker",
+				input: `connection to server at [REDACTED_box-1], port 5432 failed`,
+				leaks: []string{"box-1", "REDACTED_box-1", "5432"},
+			},
+			{
+				name:  "hostname_alias_quoted_forged_marker",
+				input: `ssh: Could not resolve hostname "[REDACTED_node-a]": Name or service not known`,
+				leaks: []string{"node-a", "REDACTED_node-a"},
+			},
+			{
+				name:  "host_alias_quoted_forged_marker",
+				input: `ssh: connect to host "[REDACTED_node-a]": Connection refused`,
+				leaks: []string{"node-a", "REDACTED_node-a"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := RedactToolText(tc.input)
+				for _, leak := range tc.leaks {
+					if strings.Contains(got, leak) {
+						t.Errorf("RedactToolText(%q) leaked %q in %q", tc.input, leak, got)
+					}
+				}
+				if again := RedactToolText(got); again != got {
+					t.Errorf("RedactToolText not idempotent:\nonce:  %q\ntwice: %q", got, again)
+				}
+			})
+		}
+	})
+
+	t.Run("exact_whitelisted_markers_remain_idempotent", func(t *testing.T) {
+		inputs := []string{
+			`password=[REDACTED]`,
+			`FATAL: password authentication failed for user "[REDACTED]"`,
+			`FATAL: password authentication failed for user [REDACTED]`,
+			`ERROR: role "[REDACTED]" does not exist`,
+			`ERROR: role [REDACTED] does not exist`,
+			`user="[REDACTED]"`,
+			`user=[REDACTED]`,
+			`ssh: connect to host [REDACTED_HOST] port [REDACTED_PORT]`,
+			`connection to server at "[REDACTED_HOST]", port [REDACTED_PORT] failed`,
+			`ssh: Could not resolve hostname "[REDACTED_HOST]": Name or service not known`,
+		}
+		for _, in := range inputs {
+			got := RedactToolText(in)
+			if got != in {
+				t.Errorf("exact marker input changed:\nin:  %q\ngot: %q", in, got)
+			}
+		}
+	})
+
+	t.Run("wrapped_ssh_user_at_host_redacted", func(t *testing.T) {
+		cases := []struct {
+			input string
+			leaks []string
+		}{
+			{"failed on `ops@box-1` during sync", []string{"ops", "box-1"}},
+			{"target <ops@node-a> unreachable", []string{"ops", "node-a"}},
+			{"~ops@box-1~ timed out", []string{"ops", "box-1"}},
+			{"**ops@node-a:2222** refused", []string{"ops", "node-a", "2222"}},
+		}
+		for _, tc := range cases {
+			got := RedactToolText(tc.input)
+			for _, leak := range tc.leaks {
+				if strings.Contains(got, leak) {
+					t.Errorf("RedactToolText(%q) leaked %q in %q", tc.input, leak, got)
+				}
+			}
+			if !strings.Contains(got, "[REDACTED_SSH]") {
+				t.Errorf("expected [REDACTED_SSH] in %q", got)
+			}
+			if again := RedactToolText(got); again != got {
+				t.Errorf("not idempotent: once=%q twice=%q", got, again)
+			}
+		}
+	})
+}
+
+func TestPropertyRedactionAndBoundaryInvariants(t *testing.T) {
+	var (
+		pemCompleteCount  int
+		pemTruncatedCount int
+		forgedMarkerCount int
+		wrappedSSHCount   int
+		unitRejectedCount int
+	)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		token := rapid.StringMatching(`[A-Za-z0-9]{6,12}`).Draw(rt, "token")
+		user := rapid.StringMatching(`[a-z][a-z0-9]{3,7}`).Draw(rt, "user")
+		host := rapid.SampledFrom([]string{"node-a", "box-1", "backup.example.com"}).Draw(rt, "host")
+		bodyLines := rapid.IntRange(2, 24).Draw(rt, "bodyLines")
+
+		// 1. Complete multi-line PEM block never leaks via RedactSensitive.
+		pemText, secrets := buildFakePEMBlock("PRIVATE KEY", bodyLines, token)
+		outPEM := RedactSensitive("prefix\n" + pemText + "suffix")
+		for _, sec := range secrets {
+			if strings.Contains(outPEM, sec) {
+				rt.Fatalf("complete PEM leaked %q in %q", sec, outPEM)
+			}
+		}
+		if !strings.Contains(outPEM, "[REDACTED_PEM]") || !strings.Contains(outPEM, "suffix") {
+			rt.Fatalf("complete PEM redaction damaged surrounding text: %q", outPEM)
+		}
+		if RedactSensitive(outPEM) != outPEM {
+			rt.Fatalf("complete PEM redaction not idempotent: %q", outPEM)
+		}
+		pemCompleteCount++
+
+		// 2. Truncated unclosed PEM block never leaks and preserves following log lines.
+		trunc := "-----BEGIN PRIVATE KEY-----\n" + secrets[0] + "\n" + secrets[1] + "\n[2026-12-30] ok_after_pem\n"
+		outTrunc := RedactSensitive(trunc)
+		if strings.Contains(outTrunc, secrets[0]) || strings.Contains(outTrunc, secrets[1]) {
+			rt.Fatalf("truncated PEM leaked body in %q", outTrunc)
+		}
+		if !strings.Contains(outTrunc, "[REDACTED_PEM]") || !strings.Contains(outTrunc, "ok_after_pem") {
+			rt.Fatalf("truncated PEM broke marker or trailing log: %q", outTrunc)
+		}
+		if RedactSensitive(outTrunc) != outTrunc {
+			rt.Fatalf("truncated PEM redaction not idempotent: %q", outTrunc)
+		}
+		pemTruncatedCount++
+
+		// 3. Forged [REDACTED_<token>] markers in KV/user/host phrases never leak and stay idempotent.
+		forged := fmt.Sprintf(
+			`password=[REDACTED_%s] for user "[REDACTED_%s]" connect to host "[REDACTED_%s]" port 22`,
+			token, user, host,
+		)
+		outForged := RedactToolText(forged)
+		for _, leak := range []string{token, user, host} {
+			if strings.Contains(outForged, leak) {
+				rt.Fatalf("forged marker leaked %q in %q", leak, outForged)
+			}
+		}
+		if RedactToolText(outForged) != outForged {
+			rt.Fatalf("forged marker redaction not idempotent: %q", outForged)
+		}
+		forgedMarkerCount++
+
+		// 4. Wrapped SSH targets never leak and stay idempotent.
+		wrapL, wrapR := "`", "`"
+		if rapid.Bool().Draw(rt, "angleWrap") {
+			wrapL, wrapR = "<", ">"
+		}
+		sshMsg := fmt.Sprintf("target %s%s@%s%s failed", wrapL, user, host, wrapR)
+		outSSH := RedactToolText(sshMsg)
+		if strings.Contains(outSSH, user) || strings.Contains(outSSH, host) {
+			rt.Fatalf("wrapped SSH leaked in %q -> %q", sshMsg, outSSH)
+		}
+		if RedactToolText(outSSH) != outSSH {
+			rt.Fatalf("wrapped SSH redaction not idempotent: %q", outSSH)
+		}
+		wrappedSSHCount++
+
+		// 5. Leading-hyphen systemd units are always rejected.
+		flagChar := rapid.StringMatching(`[A-Za-z]`).Draw(rt, "flagChar")
+		badUnit := fmt.Sprintf("-%s%s@%s.service", flagChar, user, host)
+		if _, err := ParseSystemdUnit(badUnit); err == nil {
+			rt.Fatalf("ParseSystemdUnit accepted leading-hyphen unit %q", badUnit)
+		}
+		unitRejectedCount++
+	})
+
+	const minCoverage = 20
+	if pemCompleteCount < minCoverage ||
+		pemTruncatedCount < minCoverage ||
+		forgedMarkerCount < minCoverage ||
+		wrappedSSHCount < minCoverage ||
+		unitRejectedCount < minCoverage {
+		t.Fatalf(
+			"anti-vacuity coverage below %d: complete=%d truncated=%d forged=%d wrappedSSH=%d unitRejected=%d",
+			minCoverage, pemCompleteCount, pemTruncatedCount, forgedMarkerCount, wrappedSSHCount, unitRejectedCount,
+		)
+	}
 }

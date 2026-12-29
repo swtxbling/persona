@@ -1611,3 +1611,209 @@ func TestSeededEngineBusyLeaseInterleavingModel(t *testing.T) {
 		})
 	}
 }
+
+func TestRelativeAndColonPathsNormalizedForLocalRsync(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+
+	relHome := "node-a:home"
+	relBackup := "box-1:backups"
+	for _, sub := range []string{"tls", "data"} {
+		mustMkdirAll(t, filepath.Join(root, relHome, sub))
+	}
+	mustWriteFile(t, filepath.Join(root, relHome, "hub.json"), `{"database_url":"postgres://pguser:s3cr3tPGPass@127.0.0.1:5432/persona"}`)
+	mustWriteFile(t, filepath.Join(root, relHome, "secret.key"), "dummy-key")
+	mustWriteFile(t, filepath.Join(root, relHome, "tls", "hub.crt"), "dummy-crt")
+	mustWriteFile(t, filepath.Join(root, relHome, "tls", "hub.key"), "dummy-key")
+	mustWriteFile(t, filepath.Join(root, relHome, "data", "sample.txt"), "hello")
+
+	// 1. ParseConfig must resolve relative builtin paths to absolute paths.
+	cfg, err := ParseConfig(json.RawMessage(fmt.Sprintf(
+		`{"execution_mode":"builtin","persona_home":%q,"backup_dir":%q}`,
+		relHome, relBackup,
+	)), root)
+	if err != nil {
+		t.Fatalf("ParseConfig failed: %v", err)
+	}
+	if !filepath.IsAbs(cfg.Builtin.PersonaHome) {
+		t.Fatalf("PersonaHome not normalized to absolute path: %q", cfg.Builtin.PersonaHome)
+	}
+	if !filepath.IsAbs(cfg.Builtin.BackupDir) {
+		t.Fatalf("BackupDir not normalized to absolute path: %q", cfg.Builtin.BackupDir)
+	}
+	if !filepath.IsAbs(cfg.StatusFile) || !filepath.IsAbs(cfg.LogFile) {
+		t.Fatalf("derived StatusFile/LogFile not absolute: status=%q log=%q", cfg.StatusFile, cfg.LogFile)
+	}
+
+	// 2. Direct BackupEngine.backupFiles with relative colon paths must pass absolute
+	// source, destination, and --link-dest arguments to rsync.
+	prevName := "2026-12-29T033000+0000"
+	mustMkdirAll(t, filepath.Join(root, relBackup, "files", "daily", prevName))
+
+	directCfg := BuiltinConfig{
+		PersonaHome: relHome,
+		BackupDir:   relBackup,
+	}
+	fake := &fakeCmdExec{
+		handler: func(_ context.Context, spec CommandSpec) CommandResult {
+			if filepath.Base(spec.Name) == "rsync" {
+				src := spec.Args[len(spec.Args)-2]
+				dst := spec.Args[len(spec.Args)-1]
+				if err := copyDirRecursive(strings.TrimSuffix(src, "/"), strings.TrimSuffix(dst, "/")); err != nil {
+					return CommandResult{ExitCode: 1, Stderr: err.Error(), Err: err}
+				}
+			}
+			return CommandResult{}
+		},
+	}
+	e := newBackupEngine(fake, nil, nil)
+	_, _, _, err = e.backupFiles(context.Background(), directCfg, resolvedTools{Rsync: "rsync"}, "2026-12-30T033000+0000", func(string, ...any) {})
+	if err != nil {
+		t.Fatalf("backupFiles failed: %v", err)
+	}
+	calls := fake.recorded()
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 rsync call, got %d", len(calls))
+	}
+	args := calls[0].Args
+	src := args[len(args)-2]
+	dst := args[len(args)-1]
+	if !filepath.IsAbs(src) {
+		t.Fatalf("rsync local source is not absolute (risks remote host:path parsing): %q", src)
+	}
+	if !filepath.IsAbs(dst) {
+		t.Fatalf("rsync local destination is not absolute (risks remote host:path parsing): %q", dst)
+	}
+	idx := slices.Index(args, "--link-dest")
+	if idx < 0 || idx+1 >= len(args) {
+		t.Fatalf("expected --link-dest in rsync args: %v", args)
+	}
+	linkDest := args[idx+1]
+	wantLinkDest, err := filepath.Abs(filepath.Join(relBackup, "files", "daily", prevName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(linkDest) || linkDest != wantLinkDest {
+		t.Fatalf("--link-dest = %q, want absolute %q", linkDest, wantLinkDest)
+	}
+
+	// 3. Direct syncToRemote with relative colon-containing local paths must pass absolute
+	// local source arguments to rsync while keeping remote destination host:path intact.
+	remote, err := ParseRemoteTarget("box-1", "backups/hub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteFake := &fakeCmdExec{
+		handler: func(_ context.Context, spec CommandSpec) CommandResult {
+			if filepath.Base(spec.Name) == "ssh" {
+				if strings.Contains(spec.Stdin, "PREV_REMOTE_FILES=") {
+					return CommandResult{Stdout: "PREV_REMOTE_FILES=" + prevName + "\n"}
+				}
+				if strings.Contains(spec.Stdin, "REMOTE_TOTAL_DU=") {
+					return CommandResult{Stdout: "REMOTE_DB_DAILY=1\nREMOTE_DB_WEEKLY=1\nREMOTE_FILES_DAILY=1\nREMOTE_TOTAL_DU=1.0M\n"}
+				}
+			}
+			return CommandResult{}
+		},
+	}
+	relDBDir := filepath.Join(relBackup, "db", "daily", "2026-12-30T033000+0000")
+	relFilesDir := filepath.Join(relBackup, "files", "daily", "2026-12-30T033000+0000")
+	relRestore := filepath.Join(relBackup, "RESTORE.md")
+	mustMkdirAll(t, relDBDir)
+	mustWriteFile(t, relRestore, "# restore\n")
+	remoteEngine := newBackupEngine(remoteFake, nil, nil)
+	_, err = remoteEngine.syncToRemote(
+		context.Background(),
+		BuiltinConfig{Remote: remote, KeepDailyDB: 2, KeepWeeklyDB: 1, KeepDailyFiles: 2},
+		resolvedTools{Rsync: "rsync", SSH: "ssh"},
+		"2026-12-30T033000+0000", "2026-W53",
+		relDBDir, relFilesDir, relRestore,
+		func(string, ...any) {},
+	)
+	if err != nil {
+		t.Fatalf("syncToRemote failed: %v", err)
+	}
+	rsyncSeen := 0
+	for _, c := range remoteFake.recorded() {
+		if filepath.Base(c.Name) != "rsync" {
+			continue
+		}
+		rsyncSeen++
+		localArg := c.Args[len(c.Args)-2]
+		if !filepath.IsAbs(localArg) {
+			t.Fatalf("syncToRemote passed non-absolute local rsync source %q (args=%v)", localArg, c.Args)
+		}
+	}
+	if rsyncSeen != 3 {
+		t.Fatalf("expected 3 rsync calls in syncToRemote (db, files, RESTORE.md), got %d", rsyncSeen)
+	}
+}
+
+type panicLookPathExec struct {
+	base CommandExecutor
+}
+
+func (p panicLookPathExec) LookPath(name string, extraDirs []string) (string, error) {
+	if name == "pg_dump" {
+		panic("simulated LookPath panic during preflight")
+	}
+	return p.base.LookPath(name, extraDirs)
+}
+
+func (p panicLookPathExec) Run(ctx context.Context, spec CommandSpec) CommandResult {
+	return p.base.Run(ctx, spec)
+}
+
+func TestPreflightPanicReleasesLockAndResetsRunningState(t *testing.T) {
+	root := t.TempDir()
+	home := setupFixturePersonaHome(t, root)
+	dir := filepath.Join(root, "backups")
+	cfg, err := ParseConfig(json.RawMessage(fmt.Sprintf(
+		`{"execution_mode":"builtin","persona_home":%q,"backup_dir":%q}`, home, dir,
+	)), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 30, 3, 30, 0, 0, time.UTC)
+	baseExec := makeFakeBackupExecutor(t, false, 0)
+	e := newBackupEngine(panicLookPathExec{base: baseExec}, func() time.Time { return now }, func() (string, error) { return root, nil })
+
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		e.Start(context.Background(), cfg, TriggerKindManual, nil)
+	}()
+	if !panicked {
+		t.Fatal("expected preflight LookPath panic to propagate")
+	}
+
+	if snap := e.Snapshot(); snap.Running || snap.Phase != PhaseIdle {
+		t.Fatalf("engine snapshot wedged after preflight panic: %+v", snap)
+	}
+
+	f, err := os.OpenFile(filepath.Join(dir, ".backup.lock"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open lock file: %v", err)
+	}
+	lockErr := lockFileExclusive(f)
+	if lockErr == nil {
+		unlockFile(f)
+	}
+	_ = f.Close()
+	if lockErr != nil {
+		t.Fatalf(".backup.lock remained held after preflight panic: %v", lockErr)
+	}
+
+	e.exec = baseExec
+	done, imm := e.Start(context.Background(), cfg, TriggerKindManual, nil)
+	if imm != nil || done == nil {
+		t.Fatalf("subsequent Start failed after preflight panic: imm=%+v", imm)
+	}
+	if out := <-done; out.Code != EngineOutcomeOK {
+		t.Fatalf("subsequent run failed: %+v", out)
+	}
+}

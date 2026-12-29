@@ -32,7 +32,7 @@ const (
 )
 
 var (
-	systemdUnitPattern   = regexp.MustCompile(`^[A-Za-z0-9@._-]{1,128}\.service$`)
+	systemdUnitPattern   = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9@._-]{0,127}\.service$`)
 	dbNamePattern        = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$`)
 	remoteHostPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9@._-]{0,127}$`)
 	remoteSegmentPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -274,12 +274,20 @@ func ParseConfig(raw json.RawMessage, homeDir string) (Config, error) {
 		if err != nil {
 			return Config{}, fmt.Errorf("persona_home: %w", err)
 		}
+		personaHome, err = filepath.Abs(personaHome)
+		if err != nil {
+			return Config{}, fmt.Errorf("persona_home: %w", err)
+		}
 
 		backupRaw := defaultBackupDir
 		if in.BackupDir != nil && strings.TrimSpace(*in.BackupDir) != "" {
 			backupRaw = *in.BackupDir
 		}
 		backupDir, err := expandPath(backupRaw, homeDir)
+		if err != nil {
+			return Config{}, fmt.Errorf("backup_dir: %w", err)
+		}
+		backupDir, err = filepath.Abs(backupDir)
 		if err != nil {
 			return Config{}, fmt.Errorf("backup_dir: %w", err)
 		}
@@ -298,6 +306,10 @@ func ParseConfig(raw json.RawMessage, homeDir string) (Config, error) {
 		pgBinDir := ""
 		if in.PgBinDir != nil && strings.TrimSpace(*in.PgBinDir) != "" {
 			pgBinDir, err = expandPath(*in.PgBinDir, homeDir)
+			if err != nil {
+				return Config{}, fmt.Errorf("pg_bin_dir: %w", err)
+			}
+			pgBinDir, err = filepath.Abs(pgBinDir)
 			if err != nil {
 				return Config{}, fmt.Errorf("pg_bin_dir: %w", err)
 			}

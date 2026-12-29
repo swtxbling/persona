@@ -340,24 +340,25 @@ func (e *BackupEngine) Start(
 	}
 	e.mu.Unlock()
 
-	pre, preErr := e.preflight(cfg.Builtin)
-	if preErr != nil {
-		e.mu.Lock()
-		e.snap = RunSnapshot{Phase: PhaseIdle}
-		e.mu.Unlock()
-		return nil, preErr
-	}
-
+	var pre preflightResult
 	launched := false
 	defer func() {
 		if !launched {
-			unlockFile(pre.lockFile)
-			_ = pre.lockFile.Close()
+			if pre.lockFile != nil {
+				unlockFile(pre.lockFile)
+				_ = pre.lockFile.Close()
+			}
 			e.mu.Lock()
 			e.snap = RunSnapshot{Phase: PhaseIdle}
 			e.mu.Unlock()
 		}
 	}()
+
+	var preErr *EngineOutcome
+	pre, preErr = e.preflight(cfg.Builtin)
+	if preErr != nil {
+		return nil, preErr
+	}
 
 	if onChange != nil {
 		onChange(PhasePreflight, nil)
@@ -481,6 +482,14 @@ func (e *BackupEngine) preflight(b BuiltinConfig) (preflightResult, *EngineOutco
 		}
 	}
 
+	releaseLock := true
+	defer func() {
+		if releaseLock {
+			unlockFile(lf)
+			_ = lf.Close()
+		}
+	}()
+
 	hubJSONPath := filepath.Join(b.PersonaHome, "hub.json")
 	pg, err := parsePGConfig(hubJSONPath)
 	if err != nil {
@@ -491,8 +500,6 @@ func (e *BackupEngine) preflight(b BuiltinConfig) (preflightResult, *EngineOutco
 		}
 		detail := RedactSensitive(err.Error())
 		e.recordPreflightFailure(b, detail)
-		unlockFile(lf)
-		_ = lf.Close()
 		return preflightResult{}, &EngineOutcome{
 			Code:        code,
 			Detail:      detail,
@@ -505,14 +512,13 @@ func (e *BackupEngine) preflight(b BuiltinConfig) (preflightResult, *EngineOutco
 	if err != nil {
 		detail := RedactSensitive(err.Error())
 		e.recordPreflightFailure(b, detail)
-		unlockFile(lf)
-		_ = lf.Close()
 		return preflightResult{}, &EngineOutcome{
 			Code:   EngineOutcomePreflightFailed,
 			Detail: detail,
 		}
 	}
 
+	releaseLock = false
 	return preflightResult{pg: pg, tools: tools, lockFile: lf}, nil
 }
 
@@ -1070,9 +1076,21 @@ func (e *BackupEngine) backupFiles(
 		args = append(args, "--exclude", pat)
 	}
 	if prevSnap != "" {
-		args = append(args, "--link-dest", prevSnap)
+		absPrev, err := localRsyncPath(prevSnap)
+		if err != nil {
+			return "", 0, false, fmt.Errorf("resolve previous files snapshot: %w", err)
+		}
+		args = append(args, "--link-dest", absPrev)
 	}
-	args = append(args, b.PersonaHome+string(filepath.Separator), staging+string(filepath.Separator))
+	absSrc, err := localRsyncPath(b.PersonaHome)
+	if err != nil {
+		return "", 0, false, fmt.Errorf("resolve persona_home: %w", err)
+	}
+	absStaging, err := localRsyncPath(staging)
+	if err != nil {
+		return "", 0, false, fmt.Errorf("resolve staging dir: %w", err)
+	}
+	args = append(args, absSrc+string(filepath.Separator), absStaging+string(filepath.Separator))
 
 	tFiles := time.Now()
 	res := e.exec.Run(ctx, CommandSpec{Name: tools.Rsync, Args: args})
@@ -1307,10 +1325,14 @@ func (e *BackupEngine) syncToRemote(
 	sshTransport := buildSSHTransport(tools.SSH)
 
 	// 2. Push DB snapshot to remote staging.
+	absLocalDB, err := localRsyncPath(localDBDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve local DB snapshot: %w", err)
+	}
 	dbStaging := fmt.Sprintf("%s:%s/db/daily/.staging-%s/", host, remoteDir, tsTag)
 	resDB := e.exec.Run(ctx, CommandSpec{
 		Name: tools.Rsync,
-		Args: []string{"-a", "-e", sshTransport, localDBDir + string(filepath.Separator), dbStaging},
+		Args: []string{"-a", "-e", sshTransport, absLocalDB + string(filepath.Separator), dbStaging},
 	})
 	if resDB.Err != nil {
 		return nil, fmt.Errorf("remote DB rsync failed (rc=%d): %s", resDB.ExitCode, truncateRunes(strings.TrimSpace(RedactSensitive(resDB.Stderr)), 240))
@@ -1323,12 +1345,16 @@ func (e *BackupEngine) syncToRemote(
 	}
 
 	// 4. Push frozen local files snapshot with --link-dest.
+	absLocalFiles, err := localRsyncPath(localFilesDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve local files snapshot: %w", err)
+	}
 	filesStaging := fmt.Sprintf("%s:%s/files/daily/.staging-%s/", host, remoteDir, tsTag)
 	fArgs := []string{"-a", "--delete", "-e", sshTransport}
 	if prevRemote != "" {
 		fArgs = append(fArgs, "--link-dest", "../"+prevRemote)
 	}
-	fArgs = append(fArgs, localFilesDir+string(filepath.Separator), filesStaging)
+	fArgs = append(fArgs, absLocalFiles+string(filepath.Separator), filesStaging)
 	resFiles := e.exec.Run(ctx, CommandSpec{Name: tools.Rsync, Args: fArgs})
 	if resFiles.Err != nil {
 		return nil, fmt.Errorf("remote files rsync failed (rc=%d): %s", resFiles.ExitCode, truncateRunes(strings.TrimSpace(RedactSensitive(resFiles.Stderr)), 240))
@@ -1348,12 +1374,14 @@ func (e *BackupEngine) syncToRemote(
 
 	// Best-effort copy RESTORE.md to remote root.
 	if _, err := os.Stat(restorePath); err == nil {
-		qCtx, cancel := context.WithTimeout(ctx, sshQuickTimeout)
-		_ = e.exec.Run(qCtx, CommandSpec{
-			Name: tools.Rsync,
-			Args: []string{"-a", "-e", sshTransport, restorePath, fmt.Sprintf("%s:%s/RESTORE.md", host, remoteDir)},
-		})
-		cancel()
+		if absRestore, rerr := localRsyncPath(restorePath); rerr == nil {
+			qCtx, cancel := context.WithTimeout(ctx, sshQuickTimeout)
+			_ = e.exec.Run(qCtx, CommandSpec{
+				Name: tools.Rsync,
+				Args: []string{"-a", "-e", sshTransport, absRestore, fmt.Sprintf("%s:%s/RESTORE.md", host, remoteDir)},
+			})
+			cancel()
+		}
 	}
 
 	rec := &remoteSyncRecord{
@@ -1404,13 +1432,15 @@ func (e *BackupEngine) writeStatus(
 
 	// Best-effort copy status.json to remote mirror.
 	if b.Remote.Enabled() && tools.Rsync != "" && tools.SSH != "" {
-		qCtx, cancel := context.WithTimeout(ctx, sshQuickTimeout)
-		defer cancel()
-		sshTransport := buildSSHTransport(tools.SSH)
-		_ = e.exec.Run(qCtx, CommandSpec{
-			Name: tools.Rsync,
-			Args: []string{"-a", "-e", sshTransport, statusPath, fmt.Sprintf("%s:%s/status.json", b.Remote.Host(), b.Remote.Dir())},
-		})
+		if absStatus, aerr := localRsyncPath(statusPath); aerr == nil {
+			qCtx, cancel := context.WithTimeout(ctx, sshQuickTimeout)
+			defer cancel()
+			sshTransport := buildSSHTransport(tools.SSH)
+			_ = e.exec.Run(qCtx, CommandSpec{
+				Name: tools.Rsync,
+				Args: []string{"-a", "-e", sshTransport, absStatus, fmt.Sprintf("%s:%s/status.json", b.Remote.Host(), b.Remote.Dir())},
+			})
+		}
 	}
 	return nil
 }
@@ -1823,6 +1853,10 @@ This backup directory is managed by the Persona ` + "`hub-backup`" + ` extension
 5. Start ` + "`personad`" + ` and verify hub health via ` + "`personad hub doctor`" + `.
 `
 	return writeFileAtomic(path, []byte(doc), 0o600)
+}
+
+func localRsyncPath(p string) (string, error) {
+	return filepath.Abs(p)
 }
 
 func buildSSHTransport(sshBin string) string {

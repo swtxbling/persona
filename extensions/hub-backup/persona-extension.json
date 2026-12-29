@@ -177,7 +177,7 @@
         "title": "外部 systemd 服务名（外部模式，可选）",
         "description": "仅在 execution_mode=external 时生效；点击「立即备份」或定时任务触发 systemctl --user start --no-block 的 .service 单元名，留空则只读。",
         "default": "persona-backup.service",
-        "pattern": "^$|^[A-Za-z0-9@._-]{1,128}\\.service$",
+        "pattern": "^$|^[A-Za-z0-9_][A-Za-z0-9@._-]{0,127}\\.service$",
         "maxLength": 140
       },
       "stale_after_hours": {

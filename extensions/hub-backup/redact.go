@@ -19,12 +19,14 @@ const (
 )
 
 var (
-	reAuthHeader = regexp.MustCompile(`(?i)\b(Bearer|Basic)(\s+)([A-Za-z0-9._~+/=-]+)`)
-	reQuotedKV   = regexp.MustCompile(`(?im)(["']?[A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization|cookie)[A-Za-z0-9_.-]*["']?\s*[:=]\s*)(?:"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"(?:[^"\\\r\n]|\\[^\r\n])*\\?\r?$|'(?:[^'\\\r\n]|\\[^\r\n])*\\?\r?$)`)
-	reUnquotedKV = regexp.MustCompile(`(?i)(["']?[A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization|cookie)[A-Za-z0-9_.-]*["']?\s*[:=]\s*)([^\s"',}\]]+)`)
-	reTokenPref  = regexp.MustCompile(`\b(jd_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16})\b`)
-	rePEMBlock   = regexp.MustCompile(`(?s)-----BEGIN [^-]+-----.*?-----END [^-]+-----`)
-	reCtrlUnsafe = regexp.MustCompile(`[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]`)
+	reAuthHeader    = regexp.MustCompile(`(?i)\b(Bearer|Basic)([ \t]+)([A-Za-z0-9._~+/=-]+)`)
+	reQuotedKV      = regexp.MustCompile(`(?im)(["']?[A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization|cookie)[A-Za-z0-9_.-]*["']?[ \t]*[:=][ \t]*)(?:"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"(?:[^"\\\r\n]|\\[^\r\n])*\\?\r?$|'(?:[^'\\\r\n]|\\[^\r\n])*\\?\r?$)`)
+	reUnquotedKV    = regexp.MustCompile(`(?i)(["']?[A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization|cookie)[A-Za-z0-9_.-]*["']?[ \t]*[:=][ \t]*)(\[[^\s"',}\]]*\]|[^\s"',}\]]+)`)
+	reTokenPref     = regexp.MustCompile(`\b(jd_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16})\b`)
+	rePEMBlock      = regexp.MustCompile(`(?s)-----BEGIN [^-]+-----.*?-----END [^-]+-----`)
+	rePEMTruncated  = regexp.MustCompile(`(?m)-----BEGIN [A-Z0-9 ]+-----[ \t]*(?:\r?\n(?:(?i:Proc-Type|DEK-Info|Content-Domain|Originator-Certificate|MIC-Info):[ \t]*[^\r\n]*|[ \t]*[A-Za-z0-9+/=]+[ \t]*|[ \t]*))*`)
+	rePEMOrphanTail = regexp.MustCompile(`\A(?:(?:(?i:Proc-Type|DEK-Info|Content-Domain|Originator-Certificate|MIC-Info):[ \t]*[^\n]*|[ \t]*[A-Za-z0-9+/=]+[ \t]*|[ \t]*)\n)*-----END [A-Z0-9 ]+-----[ \t]*(?:\n|$)`)
+	reCtrlUnsafe    = regexp.MustCompile(`[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]`)
 )
 
 // redactURLUserinfo scrubs userinfo (user:password@ or token@) from URLs up to the
@@ -80,13 +82,19 @@ func RedactSensitive(s string) string {
 	if s == "" {
 		return ""
 	}
-	out := rePEMBlock.ReplaceAllString(s, "[REDACTED_PEM]")
+	out := s
+	if strings.Contains(out, "-----BEGIN ") {
+		out = rePEMBlock.ReplaceAllString(out, "[REDACTED_PEM]")
+		if strings.Contains(out, "-----BEGIN ") {
+			out = rePEMTruncated.ReplaceAllString(out, "[REDACTED_PEM]")
+		}
+	}
 	out = redactURLUserinfo(out)
 	out = reAuthHeader.ReplaceAllString(out, "${1}${2}[REDACTED]")
 	out = reQuotedKV.ReplaceAllString(out, `${1}"[REDACTED]"`)
 	out = reUnquotedKV.ReplaceAllStringFunc(out, func(match string) string {
 		sub := reUnquotedKV.FindStringSubmatch(match)
-		if len(sub) < 3 || strings.HasPrefix(sub[2], "[REDACTED") {
+		if len(sub) < 3 || isExactRedactionMarker(sub[2]) {
 			return match
 		}
 		return sub[1] + "[REDACTED]"
@@ -152,10 +160,22 @@ func readTailLines(path string, maxLines int) ([]string, error) {
 		}
 	}
 
-	rawLines := strings.Split(strings.ReplaceAll(string(buf), "\r\n", "\n"), "\n")
+	normalized := strings.ReplaceAll(string(buf), "\r\n", "\n")
+	// Collapse complete PEM blocks before checking for an orphan PEM tail straddling the
+	// 64 KiB seek boundary, then redact the full buffer before splitting into lines so
+	// multi-line PEM blocks cannot escape when sliced to maxLines.
+	if strings.Contains(normalized, "-----BEGIN ") {
+		normalized = rePEMBlock.ReplaceAllString(normalized, "[REDACTED_PEM]")
+	}
+	if offset > 0 && strings.Contains(normalized, "-----END ") {
+		normalized = rePEMOrphanTail.ReplaceAllString(normalized, "[REDACTED_PEM]\n")
+	}
+	redacted := RedactSensitive(normalized)
+
+	rawLines := strings.Split(redacted, "\n")
 	filtered := make([]string, 0, len(rawLines))
 	for _, ln := range rawLines {
-		cleaned := strings.TrimRight(RedactSensitive(ln), " \t")
+		cleaned := strings.TrimRight(ln, " \t")
 		if strings.TrimSpace(cleaned) == "" {
 			continue
 		}
@@ -186,7 +206,7 @@ var (
 	// reSSHUserAtHost matches user@host[:port|:path] SSH targets (including bracketed IPv6
 	// hosts with optional zone IDs or IPv4-mapped tails, and bare :: IPv6 literals) and
 	// login-style account names.
-	reSSHUserAtHost = regexp.MustCompile(`(^|[\s"'=(,:;{\[])[A-Za-z0-9][A-Za-z0-9._-]*@(?:` + sshBracketHost + `|::[0-9A-Fa-f:.]*(?:%[A-Za-z0-9._-]+)?|[A-Za-z0-9][A-Za-z0-9._-]*)(?::[0-9]{1,5}|:[^\s"'<>]+)?`)
+	reSSHUserAtHost = regexp.MustCompile("(^|[\\s\"'=(,:;{\\[<`~*])[A-Za-z0-9][A-Za-z0-9._-]*@(?:" + sshBracketHost + `|::[0-9A-Fa-f:.]*(?:%[A-Za-z0-9._-]+)?|[A-Za-z0-9][A-Za-z0-9._-]*)(?::[0-9]{1,5}|:[^\s"'<>` + "`" + `~*]+)?`)
 	// reSSHHostAbsPath matches host:~/dir and host:/abs/dir SSH/rsync targets, including
 	// bracketed IPv6 hosts and already-redacted user@host markers followed by a path.
 	reSSHHostAbsPath = regexp.MustCompile(`(?:\b[A-Za-z0-9][A-Za-z0-9._-]*|` + sshBracketHost + `|\[REDACTED_SSH\]):~?/` + pathFirst + pathRest + `*`)
@@ -205,7 +225,7 @@ var (
 	reHostnameAliasBare   = regexp.MustCompile(`(?i)(\b(?:could not resolve hostname|cannot resolve hostname|resolve hostname|resolve host|hostname|host\s+name|server\s+at)\s+)([A-Za-z0-9][A-Za-z0-9._-]*)([:;,.!?'"\)\]\}\s]|$)`)
 	// reServerPortPhrase matches libpq "server at <alias>, port <port>" wording and redacts
 	// both the host alias and the port while preserving the prefix, quotes and "port ".
-	reServerPortPhrase = regexp.MustCompile(`(?i)(\bserver\s+at\s+)("[^"\r\n]*"|'[^'\r\n]*'|\[REDACTED_HOST\]|[A-Za-z0-9][A-Za-z0-9._-]*)(\s*,\s*port\s+)([0-9]{1,5})\b`)
+	reServerPortPhrase = regexp.MustCompile(`(?i)(\bserver\s+at\s+)("[^"\r\n]*"|'[^'\r\n]*'|\[[^\s"'<>]*\]|[A-Za-z0-9][A-Za-z0-9._-]*)(\s*,\s*port\s+)([0-9]{1,5})\b`)
 	// reHostAliasQuoted and reHostAliasBarePunct scrub quoted aliases and bare aliases with
 	// explicit punctuation/end-of-line after host/to host without touching ordinary prose such
 	// as "Host access was denied".
@@ -213,15 +233,15 @@ var (
 	reHostAliasBarePunct = regexp.MustCompile(`(?i)(\b(?:to host|host)\s+)([A-Za-z0-9][A-Za-z0-9._-]*)([:;,.!?'"\)\]\}\r\n\t]|$)`)
 	// reHostPortPhrase matches the standard OpenSSH "connect to host <alias> port <port>"
 	// wording, redacting both the pure-word host alias and the port while keeping "port ".
-	reHostPortPhrase = regexp.MustCompile(`(?i)(\b(?:to host|host|hostname)\s+)("[^"\r\n]*"|'[^'\r\n]*'|\[REDACTED_HOST\]|[A-Za-z0-9][A-Za-z0-9._-]*)(\s+port\s+)([0-9]{1,5})\b`)
+	reHostPortPhrase = regexp.MustCompile(`(?i)(\b(?:to host|host|hostname)\s+)("[^"\r\n]*"|'[^'\r\n]*'|\[[^\s"'<>]*\]|[A-Za-z0-9][A-Za-z0-9._-]*)(\s+port\s+)([0-9]{1,5})\b`)
 	// Database authentication/role error user rules preserve the phrase prefix and replace
 	// the user name with [REDACTED].
 	reDBUserForQuoted = regexp.MustCompile(`(?i)(\bfor user\s+)("[^"\r\n]*"|'[^'\r\n]*')`)
-	reDBUserForBare   = regexp.MustCompile(`(?i)(\bfor user\s+)([^\s"',;}\]\[]+)`)
+	reDBUserForBare   = regexp.MustCompile(`(?i)(\bfor user\s+)(\[[^\s"',;}\]]*\]|[^\s"',;}\]\[]+)`)
 	reUserQuoted      = regexp.MustCompile(`(?i)(\buser\s+)("[^"\r\n]*"|'[^'\r\n]*')`)
 	reRoleQuoted      = regexp.MustCompile(`(?i)(\brole\s+)("[^"\r\n]*"|'[^'\r\n]*')`)
-	reRoleBare        = regexp.MustCompile(`(?i)(\brole\s+)([^\s"',;}\]\[]+)(\s+(?:does not exist|already exists|not found|does not|is not))`)
-	reUserAssign      = regexp.MustCompile(`(?i)(\b(?:pg)?(?:username|user|role)\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s"',;}\]\[]+)`)
+	reRoleBare        = regexp.MustCompile(`(?i)(\brole\s+)(\[[^\s"',;}\]]*\]|[^\s"',;}\]\[]+)(\s+(?:does not exist|already exists|not found|does not|is not))`)
+	reUserAssign      = regexp.MustCompile(`(?i)(\b(?:pg)?(?:username|user|role)\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|\[[^\s"',;}\]]*\]|[^\s"',;}\]\[]+)`)
 	// reFQDN matches bare fully-qualified hostnames with common internal/public TLDs while
 	// leaving ordinary file names such as status.json or backup.log intact.
 	reFQDN = regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|io|internal|local|lan|corp|home|arpa|example|test|invalid|co|ai|dev|cloud|edu|gov|info|biz|me|xyz|top|site|online|tech|app)\b`)
@@ -417,12 +437,12 @@ func redactBareIPv6(s string) string {
 func redactedHostAlias(val string) string {
 	if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') && val[len(val)-1] == val[0] {
 		inner := val[1 : len(val)-1]
-		if strings.HasPrefix(inner, "[REDACTED") {
+		if isExactRedactionMarker(inner) {
 			return val
 		}
 		return val[:1] + "[REDACTED_HOST]" + val[:1]
 	}
-	if strings.HasPrefix(val, "[REDACTED") {
+	if isExactRedactionMarker(val) {
 		return val
 	}
 	return "[REDACTED_HOST]"
@@ -457,7 +477,7 @@ func redactQuotedValue(re *regexp.Regexp, s string) string {
 		val := sub[2]
 		quote := val[:1]
 		inner := val[1 : len(val)-1]
-		if strings.HasPrefix(inner, "[REDACTED") {
+		if isExactRedactionMarker(inner) {
 			return m
 		}
 		return sub[1] + quote + "[REDACTED]" + quote
@@ -470,7 +490,7 @@ func redactBareValue(re *regexp.Regexp, s string) string {
 		if len(sub) < 3 {
 			return m
 		}
-		if strings.HasPrefix(sub[2], "[REDACTED") {
+		if isExactRedactionMarker(sub[2]) {
 			return m
 		}
 		return sub[1] + "[REDACTED]"
@@ -483,7 +503,7 @@ func redactRoleBareValue(re *regexp.Regexp, s string) string {
 		if len(sub) < 4 {
 			return m
 		}
-		if strings.HasPrefix(sub[2], "[REDACTED") {
+		if isExactRedactionMarker(sub[2]) {
 			return m
 		}
 		return sub[1] + "[REDACTED]" + sub[3]
@@ -499,12 +519,12 @@ func redactAssignValue(re *regexp.Regexp, s string) string {
 		val := sub[2]
 		if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') && val[len(val)-1] == val[0] {
 			inner := val[1 : len(val)-1]
-			if strings.HasPrefix(inner, "[REDACTED") {
+			if isExactRedactionMarker(inner) {
 				return m
 			}
 			return sub[1] + val[:1] + "[REDACTED]" + val[:1]
 		}
-		if strings.HasPrefix(val, "[REDACTED") {
+		if isExactRedactionMarker(val) {
 			return m
 		}
 		return sub[1] + "[REDACTED]"
@@ -520,12 +540,12 @@ func redactHostAliasValue(re *regexp.Regexp, s string) string {
 		val := sub[2]
 		if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') && val[len(val)-1] == val[0] {
 			inner := val[1 : len(val)-1]
-			if strings.HasPrefix(inner, "[REDACTED") {
+			if isExactRedactionMarker(inner) {
 				return m
 			}
 			return sub[1] + val[:1] + "[REDACTED_HOST]" + val[:1] + sub[3]
 		}
-		if strings.HasPrefix(val, "[REDACTED") {
+		if isExactRedactionMarker(val) {
 			return m
 		}
 		return sub[1] + "[REDACTED_HOST]" + sub[3]
@@ -583,6 +603,15 @@ var emittedRedactionMarkers = [...]string{
 	"[REDACTED_PORT]",
 	"[REDACTED_SSH]",
 	"[REDACTED_URL]",
+}
+
+func isExactRedactionMarker(s string) bool {
+	for _, m := range emittedRedactionMarkers {
+		if s == m {
+			return true
+		}
+	}
+	return false
 }
 
 // redactedMarkerEnd returns the exclusive end index if s[i:] starts with one of the exact
